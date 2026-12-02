@@ -1,0 +1,90 @@
+# ==============================================================================
+# FLUX.1 Kontext (12B) 团队统一推理基准配置 (Locked Baseline Config)
+# 硬件环境标尺: NVIDIA GeForce RTX 4090 (48GB VRAM) · Ubuntu 22.04
+# 注意: 请勿在个人分支直接修改本文件！个人方法配置请在 configs/methods/<名字>.yaml 中通过 _base_ 继承覆盖。
+# ==============================================================================
+
+experiment_name: "baseline"
+
+method:
+  name: "baseline"                  # 对应 src/methods/<name>/adapter.py
+  params: {}                        # 成员自定义算法超参数统一放在各自 yaml 的此处
+
+model:
+  pretrained_model_name_or_path: "black-forest-labs/FLUX.1-Kontext-dev"  # 可通过环境变量 FLUX_KONTEXT_MODEL_PATH 覆盖为本地路径
+  torch_dtype: "bfloat16"           # bfloat16 | float16 | float32
+  device: "cuda"
+  offload_mode: "none"              # RTX 4090 48G 全模型常驻 GPU，测速零 PCIe 搬运干扰 (none | preencode_offload_text | model_cpu_offload | sequential_cpu_offload)
+
+runtime:
+  hardware_note: "NVIDIA GeForce RTX 4090 48G · Ubuntu 22.04"
+  seed: 42
+  generator_device: "cpu"           # cpu | cuda (CPU Generator 保证跨环境/子集/续跑严格一致)
+  deterministic_per_sample: true    # 第 i 个样本固定使用 seed + i，互不干扰
+
+pipeline:
+  num_inference_steps: 50           # 团队已锁定的 Baseline 标准去噪步数
+  guidance_scale: 2.5               # BFL Kontext 官方推荐嵌入式引导强度
+  true_cfg_scale: 1.0               # 保持 1.0 使用蒸馏引导（单次前向）；>1.0 且含负向词时触发双倍 CFG
+  negative_prompt: null
+  max_sequence_length: 512          # T5 最大文本 token 长度（上限 512）
+  resolution_mode: "match_input_bucket"  # match_input_bucket | match_input_aspect | fixed_1024
+  max_area: 1048576                 # 1024 * 1024
+  auto_resize: true                 # 条件图对齐 PREFERRED_KONTEXT_RESOLUTIONS 分辨率桶
+  output_type: "pil"                # pil | latent | pt
+
+scheduler:
+  type: "FlowMatchEulerDiscreteScheduler"
+  use_dynamic_shifting: true        # 按图像 token 序列长度动态计算偏移量 mu
+  time_shift_type: "exponential"    # exponential | linear
+  base_shift: 0.5
+  max_shift: 1.15
+  base_image_seq_len: 256
+  max_image_seq_len: 4096
+  shift: 1.0
+  shift_terminal: null
+  use_karras_sigmas: false
+  use_exponential_sigmas: false
+  use_beta_sigmas: false
+  stochastic_sampling: false
+  custom_sigmas: null               # 若需自定义噪声水平序列（list[float]），在此指定
+
+attention:
+  backend: "native"                 # native (PyTorch SDPA) | _native_flash | _native_cudnn | flash | _flash_3 | sage | xformers
+  processor: "default"              # default 对应原生 FluxAttnProcessor
+  fuse_qkv_projections: false       # 是否调用 pipe.transformer.fuse_qkv_projections()
+  disable_attn_checks: false        # 是否设置 DIFFUSERS_ATTN_CHECKS=0
+
+transformer:
+  num_layers: 19                    # 双流 MMDiT 块数量（结构参考/供跳层剪枝方法读取）
+  num_single_layers: 38             # 单流并行块数量
+  quantization: "none"              # none | fp8_layerwise
+  compile:
+    enabled: false
+    mode: "default"                 # default | max-autotune-no-cudagraphs | reduce-overhead | max-autotune
+    dynamic: false
+    fullgraph: false
+
+cache:
+  enabled: false
+  type: "none"                      # none | FirstBlockCache | TaylorSeerCache | MagCache | SeaCache | FasterCache | PyramidAttentionBroadcast | TextKVCache | custom
+  params: {}                        # 内置 CacheMixin 或自定义缓存的参数字典
+
+vae:
+  use_slicing: false
+  use_tiling: false
+
+benchmark:
+  dataset: "kontext_bench"          # smoketest | kontext_bench | pie_bench_pp
+  data_root: "benchmarks/data"
+  output_dir: "outputs"             # 保留兼容旧单图调试路径
+  experiments_dir: "experiments"    # 正式实验归档根目录（每次实验独立子目录）
+  warmup_runs: 3                    # 正式测速前无计时预热次数
+  stage_level_timing: true          # L1：CUDA Event 记录端到端与 4 阶段耗时（全量/子集/冒烟均开）
+  denoise_breakdown_timing: false   # L2+L3：去噪内部各阶段耗时拆分（全量默认关，子集/冒烟脚本自动开）
+  step_level_timing: false          # L3：去噪逐步骤耗时数组 step_timings_ms（全量默认关，子集/冒烟脚本自动开）
+  measure_peak_vram: true
+  source_image_mem_cache: true      # 源图内存缓存复用（消除多指令同源图的重复磁盘读取）
+  io_workers: 4                     # 后台异步预取与落盘线程数
+  async_image_save: true            # PNG 压缩落盘走后台线程，不阻塞 GPU 流水线
+  save_pie_512_copy: true           # PIE-Bench++ 评测时额外保存/对齐 512x512 版本

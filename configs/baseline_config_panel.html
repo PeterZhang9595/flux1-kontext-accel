@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FLUX.1 Kontext (12B) 团队已锁定 Baseline 参数面板</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --surface: #0b1120;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --ok-border: rgba(16, 185, 129, 0.45);
+      --ok-text: #34d399;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(245, 158, 11, 0.45);
+      --warn-text: #fbbf24;
+      --code: #93c5fd;
+    }
+    html.light {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --surface: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --ok-bg: #ecfdf5;
+      --ok-border: #6ee7b7;
+      --ok-text: #047857;
+      --warn-bg: #fffbeb;
+      --warn-border: #fcd34d;
+      --warn-text: #b45309;
+      --code: #1d4ed8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .container { max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .header-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    h1 { margin: 0; font-size: 19px; font-weight: 700; }
+    h2 { margin: 0 0 12px 0; font-size: 14px; font-weight: 600; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+    .sub { color: var(--muted); margin: 4px 0 0 0; font-size: 12.5px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--code); background: var(--surface); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      cursor: pointer;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: opacity 0.15s, border-color 0.15s;
+    }
+    button:hover { opacity: 0.9; border-color: var(--primary); }
+    button.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .status-banner {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--ok-border);
+      background: var(--ok-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .status-banner.modified {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .status-title { font-weight: 700; color: var(--ok-text); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .status-banner.modified .status-title { color: var(--warn-text); }
+    .kv-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+    .pill strong { color: var(--text); }
+    .main-grid { display: grid; grid-template-columns: 1fr; gap: 16px; align-items: start; }
+    @media (min-width: 1024px) {
+      .main-grid { grid-template-columns: 7fr 5fr; }
+      .sticky { position: sticky; top: 16px; }
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .tab-btn { border-radius: 8px; padding: 6px 11px; font-weight: 500; color: var(--muted); }
+    .tab-btn.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    .form-grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
+    @media (min-width: 640px) { .form-grid { grid-template-columns: 1fr 1fr; } }
+    .span-2 { grid-column: 1 / -1; }
+    label.field-label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 5px; }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--primary); }
+    .hint { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+    .check-row { display: flex; flex-wrap: wrap; gap: 16px; padding-top: 4px; }
+    label.check { display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: 12.5px; }
+    pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Top Header & Locked Summary -->
+    <div class="card">
+      <div class="header-row">
+        <div>
+          <h1>FLUX.1 Kontext (12B) 团队推理基准配置面板</h1>
+          <p class="sub">本页面默认已载入团队确认锁定的 <code>configs/baseline.yaml</code> 参数。成员也可在此试调参数并一键导出各自的 <code>configs/methods/&lt;姓名&gt;.yaml</code> 增量配置。</p>
+        </div>
+        <div class="btn-row">
+          <button class="primary" onclick="resetToLockedBaseline()">恢复已锁定 Baseline</button>
+          <button onclick="toggleTheme()">切换深浅色主题</button>
+        </div>
+      </div>
+
+      <!-- Locked Baseline Summary Card -->
+      <div id="statusBanner" class="status-banner">
+        <div class="status-title">
+          <span id="statusHeadline">已锁定团队 Baseline 配置（与 configs/baseline.yaml 完全一致）</span>
+          <span>目标主机：<strong>NVIDIA GeForce RTX 4090 48G · Ubuntu 22.04</strong></span>
+        </div>
+        <div class="kv-pills">
+          <span class="pill">精度/驻留: <strong>bfloat16 · offload=none</strong></span>
+          <span class="pill">种子: <strong>seed=42 (cpu, per-sample)</strong></span>
+          <span class="pill">去噪步数: <strong>steps=50</strong></span>
+          <span class="pill">引导强度: <strong>guidance=2.5 · true_cfg=1.0</strong></span>
+          <span class="pill">分辨率策略: <strong>match_input_bucket (1024², auto_resize=true)</strong></span>
+          <span class="pill">调度器: <strong>Euler Dynamic Shift (exponential [0.5, 1.15])</strong></span>
+          <span class="pill">算子/编译/缓存: <strong>attn=native · fuse_qkv=false · compile=false · cache=none</strong></span>
+          <span class="pill">测速预热/IO: <strong>warmup=3 · stage_timing=true · mem_cache=true · workers=4</strong></span>
+        </div>
+        <div id="diffList" class="hint hidden"></div>
+      </div>
+    </div>
+
+    <!-- Main Interactive Area -->
+    <div class="main-grid">
+      <!-- Left: Parameter Controls -->
+      <div>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="model" onclick="switchTab('model')">1. 模型与显存</button>
+          <button class="tab-btn" data-tab="pipeline" onclick="switchTab('pipeline')">2. Pipeline 与分辨率</button>
+          <button class="tab-btn" data-tab="scheduler" onclick="switchTab('scheduler')">3. Scheduler 调度</button>
+          <button class="tab-btn" data-tab="attention" onclick="switchTab('attention')">4. Attention</button>
+          <button class="tab-btn" data-tab="transformer" onclick="switchTab('transformer')">5. Transformer/编译</button>
+          <button class="tab-btn" data-tab="cache" onclick="switchTab('cache')">6. Cache 缓存</button>
+          <button class="tab-btn" data-tab="vae_bench" onclick="switchTab('vae_bench')">7. VAE 与测速 I/O</button>
+        </div>
+
+        <!-- Tab 1 -->
+        <div id="panel-model" class="tab-panel card">
+          <h2>1. 模型加载、精度与显存驻留策略 (model &amp; runtime)</h2>
+          <div class="form-grid">
+            <div class="span-2">
+              <label class="field-label">模型权重路径 / Repo ID (<code>pretrained_model_name_or_path</code>)</label>
+              <input id="model_id" type="text" oninput="render()" />
+              <div class="hint">在 Ubuntu 22.04 主机上可通过环境变量 <code>FLUX_KONTEXT_MODEL_PATH</code> 直接指向本地权重目录，无需改 YAML。</div>
+            </div>
+            <div>
+              <label class="field-label">推理精度 (<code>torch_dtype</code>)</label>
+              <select id="dtype" onchange="render()">
+                <option value="bfloat16">bfloat16（已锁定：官方推荐）</option>
+                <option value="float16">float16</option>
+                <option value="float32">float32</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">显存驻留模式 (<code>offload_mode</code>)</label>
+              <select id="offload_mode" onchange="render()">
+                <option value="none">none（已锁定：RTX 4090 48G 全模型常驻 GPU）</option>
+                <option value="preencode_offload_text">preencode_offload_text（仅卸载文本编码器）</option>
+                <option value="model_cpu_offload">model_cpu_offload</option>
+                <option value="sequential_cpu_offload">sequential_cpu_offload</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">全局基准随机种子 (<code>seed</code>)</label>
+              <input id="seed" type="number" oninput="render()" />
+            </div>
+            <div>
+              <label class="field-label">Generator 设备 (<code>generator_device</code>)</label>
+              <select id="generator_device" onchange="render()">
+                <option value="cpu">cpu（已锁定：跨子集/断点续跑严格一致）</option>
+                <option value="cuda">cuda</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2 -->
+        <div id="panel-pipeline" class="tab-panel card hidden">
+          <h2>2. Pipeline 推理与分辨率策略 (pipeline)</h2>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">去噪步数 (<code>num_inference_steps</code>)</label>
+              <input id="steps" type="number" min="1" max="100" oninput="render()" />
+              <div class="hint">团队 Baseline 锁定为 50 步。做少步数加速的成员可在个人 YAML 中调小。</div>
+            </div>
+            <div>
+              <label class="field-label">嵌入式引导强度 (<code>guidance_scale</code>)</label>
+              <input id="guidance_scale" type="number" step="0.1" min="1.0" max="10.0" oninput="render()" />
+              <div class="hint">团队 Baseline 锁定为 2.5（BFL 官方图像编辑推荐值）。</div>
+            </div>
+            <div>
+              <label class="field-label">True CFG 强度 (<code>true_cfg_scale</code>)</label>
+              <input id="true_cfg_scale" type="number" step="0.5" min="1.0" max="10.0" oninput="render()" />
+              <div class="hint">锁定 1.0（免 uncond 双倍前向）。</div>
+            </div>
+            <div>
+              <label class="field-label">T5 最大序列长度 (<code>max_sequence_length</code>)</label>
+              <select id="max_seq_len" onchange="render()">
+                <option value="512">512（已锁定）</option>
+                <option value="256">256</option>
+                <option value="128">128</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">输出分辨率适配策略 (<code>resolution_mode</code>)</label>
+              <select id="resolution_mode" onchange="render()">
+                <option value="match_input_bucket">match_input_bucket（已锁定：对齐源图 Kontext 官方桶）</option>
+                <option value="match_input_aspect">match_input_aspect（按源图比例与 max_area 缩放）</option>
+                <option value="fixed_1024">fixed_1024（固定输出 1024x1024）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">最大像素面积 (<code>max_area</code>)</label>
+              <select id="max_area" onchange="render()">
+                <option value="1048576">1048576 (1024²，已锁定)</option>
+                <option value="589824">589824 (768²)</option>
+                <option value="262144">262144 (512²)</option>
+              </select>
+            </div>
+            <div class="span-2 check-row">
+              <label class="check"><input id="auto_resize" type="checkbox" onchange="render()" /> 开启条件图自动分桶缩放 (<code>auto_resize: true</code>)</label>
+              <label class="check"><input id="output_pil" type="checkbox" onchange="render()" /> 输出 PIL 图像 (<code>output_type: "pil"</code>)</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3 -->
+        <div id="panel-scheduler" class="tab-panel card hidden">
+          <h2>3. Scheduler 采样调度器 (FlowMatchEulerDiscreteScheduler)</h2>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">动态时间步偏移 (<code>use_dynamic_shifting</code>)</label>
+              <select id="use_dynamic_shifting" onchange="render()">
+                <option value="true">true（已锁定）</option>
+                <option value="false">false</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">偏移函数类型 (<code>time_shift_type</code>)</label>
+              <select id="time_shift_type" onchange="render()">
+                <option value="exponential">exponential（已锁定）</option>
+                <option value="linear">linear</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label"><code>base_shift</code></label>
+              <input id="base_shift" type="number" step="0.05" oninput="render()" />
+            </div>
+            <div>
+              <label class="field-label"><code>max_shift</code></label>
+              <input id="max_shift" type="number" step="0.05" oninput="render()" />
+            </div>
+            <div>
+              <label class="field-label">Sigma 分布曲线</label>
+              <select id="sigma_schedule" onchange="render()">
+                <option value="linear">linear（已锁定：karras=false, beta=false）</option>
+                <option value="karras">use_karras_sigmas: true</option>
+                <option value="exponential">use_exponential_sigmas: true</option>
+                <option value="beta">use_beta_sigmas: true</option>
+              </select>
+            </div>
+            <div class="check-row">
+              <label class="check"><input id="stochastic_sampling" type="checkbox" onchange="render()" /> 开启随机采样 SDE (<code>stochastic_sampling</code>)</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4 -->
+        <div id="panel-attention" class="tab-panel card hidden">
+          <h2>4. Attention 算子后端与投影融合 (attention)</h2>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">Attention 调度后端 (<code>backend</code>)</label>
+              <select id="attn_backend" onchange="render()">
+                <option value="native">native（已锁定：PyTorch 原生 SDPA）</option>
+                <option value="_native_flash">_native_flash</option>
+                <option value="_native_cudnn">_native_cudnn</option>
+                <option value="flash">flash (FlashAttention-2)</option>
+                <option value="_flash_3">_flash_3 (FlashAttention-3)</option>
+                <option value="sage">sage (SageAttention INT8/FP8)</option>
+                <option value="xformers">xformers</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Attention Processor</label>
+              <input type="text" value="default (FluxAttnProcessor)" readonly />
+            </div>
+            <div class="span-2 check-row">
+              <label class="check"><input id="fuse_qkv" type="checkbox" onchange="render()" /> 开启 QKV 投影融合 (<code>fuse_qkv_projections</code>)</label>
+              <label class="check"><input id="skip_attn_checks" type="checkbox" onchange="render()" /> 关闭每次 dispatch 校验 (<code>DIFFUSERS_ATTN_CHECKS=0</code>)</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 5 -->
+        <div id="panel-transformer" class="tab-panel card hidden">
+          <h2>5. Transformer 编译与量化设置 (transformer)</h2>
+          <div class="form-grid">
+            <div class="span-2 check-row">
+              <label class="check"><input id="compile_enabled" type="checkbox" onchange="render()" /> 开启 <code>torch.compile(pipe.transformer)</code></label>
+              <label class="check"><input id="compile_dynamic" type="checkbox" onchange="render()" /> 开启 <code>dynamic=True</code></label>
+            </div>
+            <div>
+              <label class="field-label">Compile 模式 (<code>compile.mode</code>)</label>
+              <select id="compile_mode" onchange="render()">
+                <option value="default">default（已锁定）</option>
+                <option value="max-autotune-no-cudagraphs">max-autotune-no-cudagraphs</option>
+                <option value="reduce-overhead">reduce-overhead</option>
+                <option value="max-autotune">max-autotune</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">逐层混合精度 / 量化 (<code>quantization</code>)</label>
+              <select id="quant_mode" onchange="render()">
+                <option value="none">none（已锁定：纯 BF16）</option>
+                <option value="fp8_layerwise">fp8_layerwise</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 6 -->
+        <div id="panel-cache" class="tab-panel card hidden">
+          <h2>6. 扩散特征缓存配置 (cache / CacheMixin)</h2>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">缓存方法 (<code>cache.type</code>)</label>
+              <select id="cache_type" onchange="render()">
+                <option value="none">none（已锁定：Baseline 关闭缓存）</option>
+                <option value="FirstBlockCache">FirstBlockCache</option>
+                <option value="TaylorSeerCache">TaylorSeerCache</option>
+                <option value="MagCache">MagCache</option>
+                <option value="SeaCache">SeaCache</option>
+                <option value="FasterCache">FasterCache</option>
+                <option value="PyramidAttentionBroadcast">PyramidAttentionBroadcast</option>
+                <option value="TextKVCache">TextKVCache</option>
+                <option value="custom">custom（在个人 adapter.py 中挂载自研缓存）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">示例缓存阈值 (<code>threshold</code>)</label>
+              <input id="cache_threshold" type="number" step="0.02" value="0.12" oninput="render()" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 7 -->
+        <div id="panel-vae_bench" class="tab-panel card hidden">
+          <h2>7. VAE 与批量 Benchmark 测速配置 (vae &amp; benchmark)</h2>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">正式计时前预热轮数 (<code>warmup_runs</code>)</label>
+              <input id="warmup_runs" type="number" min="0" max="10" oninput="render()" />
+            </div>
+            <div>
+              <label class="field-label">异步 I/O 线程数 (<code>io_workers</code>)</label>
+              <input id="io_workers" type="number" min="1" max="16" oninput="render()" />
+            </div>
+            <div class="span-2 check-row">
+              <label class="check"><input id="vae_slicing" type="checkbox" onchange="render()" /> VAE Slicing</label>
+              <label class="check"><input id="vae_tiling" type="checkbox" onchange="render()" /> VAE Tiling</label>
+              <label class="check"><input id="stage_timing" type="checkbox" onchange="render()" /> CUDA Event 分阶段计时</label>
+              <label class="check"><input id="source_mem_cache" type="checkbox" onchange="render()" /> 源图内存缓存复用</label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Live YAML Output (Full Baseline vs Member Override Mode) -->
+      <div class="card sticky">
+        <div class="header-row" style="margin-bottom: 10px;">
+          <div>
+            <strong style="font-size: 14px;">实时配置预览</strong>
+            <div id="copyFeedback" class="hint">可切换导出完整 baseline.yaml 或成员增量 YAML</div>
+          </div>
+          <div class="btn-row">
+            <select id="export_mode" onchange="render()" style="width: auto; padding: 5px 8px;">
+              <option value="baseline">预览 configs/baseline.yaml</option>
+              <option value="zyy">生成 configs/methods/zyy.yaml</option>
+              <option value="lzx">生成 configs/methods/lzx.yaml</option>
+              <option value="slh">生成 configs/methods/slh.yaml</option>
+              <option value="ljw">生成 configs/methods/ljw.yaml</option>
+            </select>
+            <button class="primary" onclick="copyCurrentYaml()">复制 YAML</button>
+          </div>
+        </div>
+        <pre id="yamlPreview"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // 团队已确认锁定的 Baseline 唯一标尺
+    const LOCKED_BASELINE = {
+      model_id: "black-forest-labs/FLUX.1-Kontext-dev",
+      dtype: "bfloat16",
+      offload_mode: "none",
+      seed: 42,
+      generator_device: "cpu",
+      steps: 50,
+      guidance_scale: 2.5,
+      true_cfg_scale: 1.0,
+      max_seq_len: 512,
+      resolution_mode: "match_input_bucket",
+      max_area: 1048576,
+      auto_resize: true,
+      output_type: "pil",
+      use_dynamic_shifting: true,
+      time_shift_type: "exponential",
+      base_shift: 0.5,
+      max_shift: 1.15,
+      sigma_schedule: "linear",
+      stochastic_sampling: false,
+      attn_backend: "native",
+      fuse_qkv: false,
+      skip_attn_checks: false,
+      compile_enabled: false,
+      compile_mode: "default",
+      compile_dynamic: false,
+      quant_mode: "none",
+      cache_type: "none",
+      cache_threshold: 0.12,
+      vae_slicing: false,
+      vae_tiling: false,
+      warmup_runs: 3,
+      io_workers: 4,
+      stage_timing: true,
+      source_mem_cache: true
+    };
+
+    function toggleTheme() {
+      document.documentElement.classList.toggle("light");
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll(".tab-panel").forEach(el => el.classList.add("hidden"));
+      document.getElementById("panel-" + tab).classList.remove("hidden");
+      document.querySelectorAll(".tab-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.tab === tab);
+      });
+    }
+
+    function resetToLockedBaseline() {
+      const b = LOCKED_BASELINE;
+      document.getElementById("model_id").value = b.model_id;
+      document.getElementById("dtype").value = b.dtype;
+      document.getElementById("offload_mode").value = b.offload_mode;
+      document.getElementById("seed").value = b.seed;
+      document.getElementById("generator_device").value = b.generator_device;
+      document.getElementById("steps").value = b.steps;
+      document.getElementById("guidance_scale").value = b.guidance_scale;
+      document.getElementById("true_cfg_scale").value = b.true_cfg_scale;
+      document.getElementById("max_seq_len").value = String(b.max_seq_len);
+      document.getElementById("resolution_mode").value = b.resolution_mode;
+      document.getElementById("max_area").value = String(b.max_area);
+      document.getElementById("auto_resize").checked = b.auto_resize;
+      document.getElementById("output_pil").checked = (b.output_type === "pil");
+      document.getElementById("use_dynamic_shifting").value = String(b.use_dynamic_shifting);
+      document.getElementById("time_shift_type").value = b.time_shift_type;
+      document.getElementById("base_shift").value = b.base_shift;
+      document.getElementById("max_shift").value = b.max_shift;
+      document.getElementById("sigma_schedule").value = b.sigma_schedule;
+      document.getElementById("stochastic_sampling").checked = b.stochastic_sampling;
+      document.getElementById("attn_backend").value = b.attn_backend;
+      document.getElementById("fuse_qkv").checked = b.fuse_qkv;
+      document.getElementById("skip_attn_checks").checked = b.skip_attn_checks;
+      document.getElementById("compile_enabled").checked = b.compile_enabled;
+      document.getElementById("compile_mode").value = b.compile_mode;
+      document.getElementById("compile_dynamic").checked = b.compile_dynamic;
+      document.getElementById("quant_mode").value = b.quant_mode;
+      document.getElementById("cache_type").value = b.cache_type;
+      document.getElementById("cache_threshold").value = b.cache_threshold;
+      document.getElementById("vae_slicing").checked = b.vae_slicing;
+      document.getElementById("vae_tiling").checked = b.vae_tiling;
+      document.getElementById("warmup_runs").value = b.warmup_runs;
+      document.getElementById("io_workers").value = b.io_workers;
+      document.getElementById("stage_timing").checked = b.stage_timing;
+      document.getElementById("source_mem_cache").checked = b.source_mem_cache;
+      render();
+    }
+
+    function readState() {
+      return {
+        model_id: document.getElementById("model_id").value.trim(),
+        dtype: document.getElementById("dtype").value,
+        offload_mode: document.getElementById("offload_mode").value,
+        seed: parseInt(document.getElementById("seed").value || "42", 10),
+        generator_device: document.getElementById("generator_device").value,
+        steps: parseInt(document.getElementById("steps").value || "50", 10),
+        guidance_scale: parseFloat(document.getElementById("guidance_scale").value || "2.5"),
+        true_cfg_scale: parseFloat(document.getElementById("true_cfg_scale").value || "1.0"),
+        max_seq_len: parseInt(document.getElementById("max_seq_len").value, 10),
+        resolution_mode: document.getElementById("resolution_mode").value,
+        max_area: parseInt(document.getElementById("max_area").value, 10),
+        auto_resize: document.getElementById("auto_resize").checked,
+        output_type: document.getElementById("output_pil").checked ? "pil" : "latent",
+        use_dynamic_shifting: document.getElementById("use_dynamic_shifting").value === "true",
+        time_shift_type: document.getElementById("time_shift_type").value,
+        base_shift: parseFloat(document.getElementById("base_shift").value || "0.5"),
+        max_shift: parseFloat(document.getElementById("max_shift").value || "1.15"),
+        sigma_schedule: document.getElementById("sigma_schedule").value,
+        stochastic_sampling: document.getElementById("stochastic_sampling").checked,
+        attn_backend: document.getElementById("attn_backend").value,
+        fuse_qkv: document.getElementById("fuse_qkv").checked,
+        skip_attn_checks: document.getElementById("skip_attn_checks").checked,
+        compile_enabled: document.getElementById("compile_enabled").checked,
+        compile_mode: document.getElementById("compile_mode").value,
+        compile_dynamic: document.getElementById("compile_dynamic").checked,
+        quant_mode: document.getElementById("quant_mode").value,
+        cache_type: document.getElementById("cache_type").value,
+        cache_threshold: parseFloat(document.getElementById("cache_threshold").value || "0.12"),
+        vae_slicing: document.getElementById("vae_slicing").checked,
+        vae_tiling: document.getElementById("vae_tiling").checked,
+        warmup_runs: parseInt(document.getElementById("warmup_runs").value || "3", 10),
+        io_workers: parseInt(document.getElementById("io_workers").value || "4", 10),
+        stage_timing: document.getElementById("stage_timing").checked,
+        source_mem_cache: document.getElementById("source_mem_cache").checked
+      };
+    }
+
+    function computeDiffs(s) {
+      const diffs = [];
+      for (const k of Object.keys(LOCKED_BASELINE)) {
+        if (k === "cache_threshold" && s.cache_type === "none") continue;
+        if (s[k] !== LOCKED_BASELINE[k]) {
+          diffs.push(`${k}: ${LOCKED_BASELINE[k]} -> ${s[k]}`);
+        }
+      }
+      return diffs;
+    }
+
+    function buildFullYaml(s) {
+      const cacheEnabled = s.cache_type !== "none";
+      const cacheParams = s.cache_type === "FirstBlockCache"
+        ? `\n    threshold: ${s.cache_threshold}`
+        : " {}";
+      return `# FLUX.1 Kontext (12B) 团队统一推理基准配置 (configs/baseline.yaml)
+# 目标硬件: NVIDIA GeForce RTX 4090 48G · Ubuntu 22.04
+
+experiment_name: "baseline"
+
+method:
+  name: "baseline"
+  params: {}
+
+model:
+  pretrained_model_name_or_path: "${s.model_id}"
+  torch_dtype: "${s.dtype}"
+  device: "cuda"
+  offload_mode: "${s.offload_mode}"
+
+runtime:
+  hardware_note: "NVIDIA GeForce RTX 4090 48G · Ubuntu 22.04"
+  seed: ${s.seed}
+  generator_device: "${s.generator_device}"
+  deterministic_per_sample: true
+
+pipeline:
+  num_inference_steps: ${s.steps}
+  guidance_scale: ${s.guidance_scale}
+  true_cfg_scale: ${s.true_cfg_scale.toFixed(1)}
+  negative_prompt: null
+  max_sequence_length: ${s.max_seq_len}
+  resolution_mode: "${s.resolution_mode}"
+  max_area: ${s.max_area}
+  auto_resize: ${s.auto_resize}
+  output_type: "${s.output_type}"
+
+scheduler:
+  type: "FlowMatchEulerDiscreteScheduler"
+  use_dynamic_shifting: ${s.use_dynamic_shifting}
+  time_shift_type: "${s.time_shift_type}"
+  base_shift: ${s.base_shift}
+  max_shift: ${s.max_shift}
+  base_image_seq_len: 256
+  max_image_seq_len: 4096
+  shift: 1.0
+  shift_terminal: null
+  use_karras_sigmas: ${s.sigma_schedule === "karras"}
+  use_exponential_sigmas: ${s.sigma_schedule === "exponential"}
+  use_beta_sigmas: ${s.sigma_schedule === "beta"}
+  stochastic_sampling: ${s.stochastic_sampling}
+  custom_sigmas: null
+
+attention:
+  backend: "${s.attn_backend}"
+  processor: "default"
+  fuse_qkv_projections: ${s.fuse_qkv}
+  disable_attn_checks: ${s.skip_attn_checks}
+
+transformer:
+  num_layers: 19
+  num_single_layers: 38
+  quantization: "${s.quant_mode}"
+  compile:
+    enabled: ${s.compile_enabled}
+    mode: "${s.compile_mode}"
+    dynamic: ${s.compile_dynamic}
+    fullgraph: false
+
+cache:
+  enabled: ${cacheEnabled}
+  type: "${s.cache_type}"
+  params:${cacheParams}
+
+vae:
+  use_slicing: ${s.vae_slicing}
+  use_tiling: ${s.vae_tiling}
+
+benchmark:
+  dataset: "kontext_bench"
+  data_root: "benchmarks/data"
+  output_dir: "outputs"
+  warmup_runs: ${s.warmup_runs}
+  stage_level_timing: ${s.stage_timing}
+  measure_peak_vram: true
+  source_image_mem_cache: ${s.source_mem_cache}
+  io_workers: ${s.io_workers}
+  async_image_save: true
+  save_pie_512_copy: true`;
+    }
+
+    function buildMemberYaml(member, s) {
+      const b = LOCKED_BASELINE;
+      const sections = [];
+
+      if (s.steps !== b.steps || s.guidance_scale !== b.guidance_scale || s.max_seq_len !== b.max_seq_len || s.max_area !== b.max_area || s.resolution_mode !== b.resolution_mode) {
+        let block = "pipeline:";
+        if (s.steps !== b.steps) block += `\n  num_inference_steps: ${s.steps}`;
+        if (s.guidance_scale !== b.guidance_scale) block += `\n  guidance_scale: ${s.guidance_scale}`;
+        if (s.max_seq_len !== b.max_seq_len) block += `\n  max_sequence_length: ${s.max_seq_len}`;
+        if (s.resolution_mode !== b.resolution_mode) block += `\n  resolution_mode: "${s.resolution_mode}"`;
+        if (s.max_area !== b.max_area) block += `\n  max_area: ${s.max_area}`;
+        sections.push(block);
+      }
+
+      if (s.sigma_schedule !== b.sigma_schedule || s.base_shift !== b.base_shift || s.max_shift !== b.max_shift || s.use_dynamic_shifting !== b.use_dynamic_shifting) {
+        let block = "scheduler:";
+        if (s.use_dynamic_shifting !== b.use_dynamic_shifting) block += `\n  use_dynamic_shifting: ${s.use_dynamic_shifting}`;
+        if (s.base_shift !== b.base_shift) block += `\n  base_shift: ${s.base_shift}`;
+        if (s.max_shift !== b.max_shift) block += `\n  max_shift: ${s.max_shift}`;
+        if (s.sigma_schedule === "karras") block += `\n  use_karras_sigmas: true`;
+        if (s.sigma_schedule === "exponential") block += `\n  use_exponential_sigmas: true`;
+        if (s.sigma_schedule === "beta") block += `\n  use_beta_sigmas: true`;
+        sections.push(block);
+      }
+
+      if (s.attn_backend !== b.attn_backend || s.fuse_qkv !== b.fuse_qkv || s.skip_attn_checks !== b.skip_attn_checks) {
+        let block = "attention:";
+        if (s.attn_backend !== b.attn_backend) block += `\n  backend: "${s.attn_backend}"`;
+        if (s.fuse_qkv !== b.fuse_qkv) block += `\n  fuse_qkv_projections: ${s.fuse_qkv}`;
+        if (s.skip_attn_checks !== b.skip_attn_checks) block += `\n  disable_attn_checks: ${s.skip_attn_checks}`;
+        sections.push(block);
+      }
+
+      if (s.compile_enabled !== b.compile_enabled || s.quant_mode !== b.quant_mode) {
+        let block = "transformer:";
+        if (s.quant_mode !== b.quant_mode) block += `\n  quantization: "${s.quant_mode}"`;
+        if (s.compile_enabled !== b.compile_enabled) {
+          block += `\n  compile:\n    enabled: ${s.compile_enabled}\n    mode: "${s.compile_mode}"\n    dynamic: ${s.compile_dynamic}`;
+        }
+        sections.push(block);
+      }
+
+      if (s.cache_type !== b.cache_type) {
+        let block = `cache:\n  enabled: true\n  type: "${s.cache_type}"`;
+        if (s.cache_type === "FirstBlockCache") {
+          block += `\n  params:\n    threshold: ${s.cache_threshold}`;
+        } else {
+          block += `\n  params: {}`;
+        }
+        sections.push(block);
+      }
+
+      const overridesStr = sections.length > 0
+        ? "\n" + sections.join("\n\n")
+        : "\n# 当前未修改任何公共开关，所有基准参数均自动继承 ../baseline.yaml";
+
+      return `# ${member} 个人加速方法配置 (configs/methods/${member}.yaml)
+_base_: "../baseline.yaml"
+
+experiment_name: "${member}_accel"
+
+method:
+  name: "${member}"
+  params:
+    # 在此填写 src/methods/${member}/ 中自定义算法的专属参数
+    example_param: 1.0
+${overridesStr}`;
+    }
+
+    function render() {
+      const s = readState();
+      const diffs = computeDiffs(s);
+      const banner = document.getElementById("statusBanner");
+      const headline = document.getElementById("statusHeadline");
+      const diffEl = document.getElementById("diffList");
+
+      if (diffs.length === 0) {
+        banner.classList.remove("modified");
+        headline.textContent = "已锁定团队 Baseline 配置（与 configs/baseline.yaml 完全一致）";
+        diffEl.classList.add("hidden");
+      } else {
+        banner.classList.add("modified");
+        headline.textContent = `当前面板相比团队锁定 Baseline 修改了 ${diffs.length} 项参数（可切换右侧下拉框导出为个人方法配置）`;
+        diffEl.textContent = "变更项: " + diffs.join(" | ");
+        diffEl.classList.remove("hidden");
+      }
+
+      const mode = document.getElementById("export_mode").value;
+      document.getElementById("yamlPreview").textContent = mode === "baseline"
+        ? buildFullYaml(s)
+        : buildMemberYaml(mode, s);
+    }
+
+    async function copyCurrentYaml() {
+      const text = document.getElementById("yamlPreview").textContent;
+      const fb = document.getElementById("copyFeedback");
+      try {
+        await navigator.clipboard.writeText(text);
+        fb.textContent = "已复制到剪贴板！";
+      } catch (err) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        fb.textContent = "已复制到剪贴板！";
+      }
+    }
+
+    resetToLockedBaseline();
+  </script>
+</body>
+</html>

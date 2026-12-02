@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Benchmark datasets & model weights (ignore raw images/parquets, keep lightweight split manifests)
+benchmarks/data/*/*
+benchmarks/data/*/images/
+benchmarks/data/*/_parquets/
+!benchmarks/data/*/.gitkeep
+!benchmarks/data/*/README.md
+!benchmarks/data/*/manifest_*.jsonl
+*.parquet
+weights/
+models_cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Experiment outputs & logs
+outputs/
+experiments/*
+!experiments/.gitkeep
+logs/
+wandb/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
