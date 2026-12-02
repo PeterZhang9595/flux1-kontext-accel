@@ -66,8 +66,8 @@ git checkout -b feat/zyy
 
 ---
 
-### 第 4 步：在远程单卡主机上跑通单图测试
-目前批量跑 Benchmark 的脚本还在规划中（见 `docs/TODO.md`），大家现阶段用下面几行 Python 就能直接在 RTX 4090 上测通自己的代码和 Baseline 对比：
+### 第 4 步：在远程单卡主机上跑通单图测试与冒烟验证
+可以直接使用 `scripts/run_smoketest_infer.py` / `scripts/run_smoketest_eval.py` 跑双数据集各 10 条冒烟测试（见 `README.md`），也可以用下面几行 Python 在 RTX 4090 上先做单图快速调试：
 
 ```python
 from src.engine import KontextEngine

@@ -20,8 +20,7 @@ flux1-kontext-accel/
 │   ├── COLLABORATION.md             # 必读：多人 Git 分支开发、修改边界与合并指南
 │   ├── DESIGN.md                    # 核心 Pipeline 引擎设计与 Adapter 交互契约说明
 │   ├── PROFILING_AND_CONSTRAINTS.md # L1/L2/L3 三级测速规范、落盘格式与成员开发约束
-│   ├── EVAL_METRICS.md              # Kontext-Bench 与 PIE-Bench++ 全部画质/编辑指标规范
-│   └── TODO.md                      # 项目整体进度与模块索引
+│   └── EVAL_METRICS.md              # Kontext-Bench 与 PIE-Bench++ 全部画质/编辑指标规范
 ├── src/
 │   ├── config.py                    # 支持 _base_ 继承与点号覆盖的 YAML 加载器
 │   ├── engine/                      # 核心推理底座（builder / kontext_runner / L1-L3 profiler）
