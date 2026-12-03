@@ -12,6 +12,11 @@
 1. **你的代码文件夹**：`src/methods/zyy/`（里面已经有 `adapter.py` 和 `core.py`，你还可以在这个文件夹里随便新建别的 `.py` 文件）
 2. **你的配置文件**：`configs/methods/zyy.yaml`（已经自动继承了 `configs/baseline.yaml` 里的全部基准参数）
 
+> **开始开发时记得改名为具体方法名**：
+> 上述以成员缩写命名的文件夹和 YAML 仅为占位模板。确定算法名称后，请用 `git mv` 将自己的占位目录和配置改名为实际方法名（仅限小写字母、数字和下划线 `_`，勿用 `-`，例如 `teacache`、`spotedit`），并同步更新 3 处引用：
+> - `src/methods/<缩写>/` → `src/methods/<method_name>/`（同步改 `adapter.py` 里的 `from src.methods.<method_name>.core import ...` 与 `Adapter.name`）
+> - `configs/methods/<缩写>.yaml` → `configs/methods/<method_name>.yaml`（同步改里面的 `method.name` 与 `experiment_name`）
+
 > **哪些文件千万不要私自改？**
 > - 不要改 `configs/baseline.yaml`（这是全组统一对比标尺，动了大家就没法对齐了；想看 Baseline 选了啥参数直接用浏览器打开 `configs/baseline_config_panel.html`）。
 > - 不要直接改 `src/engine/`、`src/config.py`、`src/methods/base.py` 里的公共代码。如果你发现自己的算法确实需要公共引擎多暴露一个参数或接口，先在群里说一声，统一改完合进 `main` 后大家拉一下即可。
@@ -105,9 +110,9 @@ print("方法自定义统计:", res.method_metrics)
 # 1. 查看修改的文件，确保没有误改公共文件或把测试大图/权重加进来
 git status
 
-# 2. 提交你分支上的改动
-git add src/methods/zyy configs/methods/zyy.yaml
-git commit -m "feat(zyy): 实现 xxx 加速方法与适配器接入"
+# 2. 提交你分支上的改动（若已将占位目录改名为实际方法名，可用 git add -A src/methods configs/methods 一并记录重命名）
+git add -A src/methods configs/methods
+git commit -m "feat(<method_name>): 实现 xxx 加速方法与适配器接入"
 
 # 3. 拉取远程最新的 main 分支并合并到你的分支，确认兼容最新底座
 git fetch origin
