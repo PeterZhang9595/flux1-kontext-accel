@@ -21,7 +21,8 @@ flux1-kontext-accel/
 │   ├── COLLABORATION.md             # 必读：多人 Git 分支开发、修改边界与合并指南
 │   ├── DESIGN.md                    # 核心 Pipeline 引擎设计与 Adapter 交互契约说明
 │   ├── PROFILING_AND_CONSTRAINTS.md # L1/L2/L3 三级测速规范、落盘格式与成员开发约束
-│   └── EVAL_METRICS.md              # Kontext-Bench 与 PIE-Bench++ 全部画质/编辑指标规范
+│   ├── EVAL_METRICS.md              # Kontext-Bench 与 PIE-Bench++ 全部画质/编辑指标规范
+│   └── EXPERIMENT_LOGGING.md        # 共享 4090 主机一页式实验记录流程与 `--tag` 命名规范
 ├── requirements.txt                 # Python 依赖清单（适配 RTX 4090 / Ubuntu 22.04）
 ├── src/
 │   ├── config.py                    # 支持 _base_ 继承与点号覆盖的 YAML 加载器
@@ -55,12 +56,15 @@ flux1-kontext-accel/
 
 ## 三、 快速开始（成员算法开发与单图验证）
 
-1. **先阅读协作规范**：开发前请先看 [`docs/COLLABORATION.md`](docs/COLLABORATION.md) 与 [`docs/DESIGN.md`](docs/DESIGN.md)，切出个人分支后再在 `src/methods/<你的缩写>/` 与 `configs/methods/<你的缩写>.yaml` 中开发。
-2. **本地权重路径覆盖（可选）**：在远程 Ubuntu 主机上若已将模型下载至本地目录，无需修改 YAML，直接设置环境变量即可：
+1. **先阅读协作规范**：开发前请先看 [`docs/COLLABORATION.md`](docs/COLLABORATION.md) 与 [`docs/DESIGN.md`](docs/DESIGN.md)，切出个人分支后再在专属方法目录与配置中开发。
+2. **重命名占位目录为实际方法名**：当前 `src/methods/<缩写>/` 与 `configs/methods/<缩写>.yaml`（`zyy` / `lzx` / `slh` / `ljw`）仅为成员占位模板。开始实现具体算法时，请将**自己的占位文件夹与配置文件改名为对应的方法名**（仅限小写字母、数字和下划线 `_`，勿用 `-`，例如 `teacache`、`spotedit`），并同步更新：
+   - `src/methods/<缩写>/` → `src/methods/<method_name>/`（同步修改 `adapter.py` 中的 `from src.methods.<method_name>.core import ...` 与 `Adapter.name`）
+   - `configs/methods/<缩写>.yaml` → `configs/methods/<method_name>.yaml`（同步修改其中的 `method.name` 与 `experiment_name`）
+3. **本地权重路径覆盖（可选）**：在远程 Ubuntu 主机上若已将模型下载至本地目录，无需修改 YAML，直接设置环境变量即可：
    ```bash
    export FLUX_KONTEXT_MODEL_PATH="/path/to/local/FLUX.1-Kontext-dev"
    ```
-3. **Python 最小调用示例**：
+4. **Python 最小调用示例**：
    ```python
    from src.engine import KontextEngine
 

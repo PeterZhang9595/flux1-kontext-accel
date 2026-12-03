@@ -10,6 +10,7 @@ Follow the rules below strictly whenever assisting with algorithm development in
 > - [`docs/DESIGN.md`](docs/DESIGN.md): `KontextEngine` 4-stage pipeline architecture and `BaseAdapter` hook contracts.
 > - [`docs/PROFILING_AND_CONSTRAINTS.md`](docs/PROFILING_AND_CONSTRAINTS.md): L1/L2/L3 profiling rules, fair benchmarking red lines, and custom timing hooks.
 > - [`docs/EVAL_METRICS.md`](docs/EVAL_METRICS.md): Locked evaluation backbones (`CLIP ViT-L/14`, `DINOv2 ViT-B/14`, `LPIPS-alex`) and metrics definitions.
+> - [`docs/EXPERIMENT_LOGGING.md`](docs/EXPERIMENT_LOGGING.md): Shared 4090 host one-page experiment logging workflow and `--tag` naming convention.
 > - [`docs/SETUP_AND_DOWNLOAD.md`](docs/SETUP_AND_DOWNLOAD.md): Environment setup (`requirements.txt`), HF mirror download for models & benchmarks, local path env vars (`FLUX_KONTEXT_MODEL_PATH`, `CLIP_MODEL_PATH`, `DINOV2_MODEL_PATH`), and end-to-end smoketest verification.
 
 ---
@@ -45,7 +46,7 @@ Read [`docs/DESIGN.md`](docs/DESIGN.md) and [`src/methods/base.py`](src/methods/
 
 - **Dynamic Discovery (No Registry Edits)**: Setting `method.name: "<member_id>"` in `configs/methods/<member_id>.yaml` automatically loads `Adapter` from `src/methods/<member_id>/adapter.py` via `importlib`. Never add central imports to `src/methods/__init__.py` or `src/__init__.py`.
 - **Choose the Minimal `BaseAdapter` Hook(s) Needed**:
-  - `setup(self, pipe, cfg)`: One-time component replacement or patching right after `FluxKontextPipeline` loads (e.g., `pipe.transformer.set_attn_processor(...)`, block forward hooks/wrappers, `pipe.scheduler = ...`, custom quantization). Note that `torch.compile` (if enabled in YAML) runs *after* `setup()`.
+  - `setup(self, pipe, cfg)`: One-time component replacement or patching right after `FluxKontextPipeline` loads (e.g., `pipe.transformer.set_attn_processor(...)`, block forward hooks/wrappers, `pipe.scheduler = ...`, custom quantization).
   - `before_sample(self, pipe, sample_meta)`: **Mandatory for stateful methods.** Reset all per-image caches, step counters, and token masks here (and keep `super().before_sample(...)`) so consecutive `engine.generate(...)` calls never leak state across images.
   - `prepare_timesteps(self, pipe, image_seq_len, num_inference_steps, device)`: Optional custom timestep/sigma schedule override.
   - `denoise_step(self, step_idx, timestep, ctx)`: Optional single-step (`x_t -> x_{t-1}`) override using `DenoiseContext`.
@@ -53,6 +54,7 @@ Read [`docs/DESIGN.md`](docs/DESIGN.md) and [`src/methods/base.py`](src/methods/
   - `after_sample(self, pipe, sample_meta) -> dict`: Return custom per-sample telemetry (e.g., `{"skipped_steps": 12, "token_keep_ratio": 0.58}`).
   - `teardown(self, pipe)`: Restore patched modules/processors cleanly.
 - **Custom Hyperparameters**: Place algorithm-specific knobs under `method.params` in `configs/methods/<member_id>.yaml` and read them via `self.params` inside `Adapter`.
+- **Keep `torch.compile` Disabled**: Do **not** enable `transformer.compile.enabled: true` in `configs/methods/<member_id>.yaml`. `kontext_bench` uses multiple aspect-ratio resolution buckets (which trigger repeated recompilations after `1024×1024` warmup), and `torch.compile` is an orthogonal compiler optimization that would confound fair algorithm-to-algorithm speedup comparisons.
 
 ---
 

@@ -59,7 +59,7 @@ transformer:
   num_layers: 19                    # 双流 MMDiT 块数量（结构参考/供跳层剪枝方法读取）
   num_single_layers: 38             # 单流并行块数量
   quantization: "none"              # none | fp8_layerwise
-  compile:
+  compile:                          # 正式对比实验全员统一保持关闭（kontext_bench 多分辨率桶易触发反复 recompile，且避免混入通用编译加速）
     enabled: false
     mode: "default"                 # default | max-autotune-no-cudagraphs | reduce-overhead | max-autotune
     dynamic: false

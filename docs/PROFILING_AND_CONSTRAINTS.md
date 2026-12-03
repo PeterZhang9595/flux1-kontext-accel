@@ -141,6 +141,7 @@ benchmark:
 - **禁止修改 `configs/baseline.yaml`**：所有方法配置只能放在 `configs/methods/<缩写>.yaml` 中通过 `_base_` 继承覆盖。
 - **禁止改动随机数与种子逻辑**：必须沿用 `KontextEngine.make_generator()`（CPU Generator，`seed + sample_idx`），确保第 `i` 张样本在所有方法上的初始噪声张量逐比特一致。
 - **禁止偷改分辨率或输出规格**：保持 `resolution_mode: "match_input_bucket"` 与 `max_area: 1048576` 一致（若方法内部在 latent 空间做多尺度/Token 裁剪，最终输出 `latents` 仍须还原到目标分桶分辨率）。
+- **正式对比实验统一关闭 `torch.compile`**：个人方法配置（`configs/methods/<缩写>.yaml`）中**不得开启** `transformer.compile.enabled: true`。原因有二：① `kontext_bench` 启用 `match_input_bucket` 后包含多种长宽比分辨率桶，而预热仅覆盖 `1024×1024`，正式评测时不同分辨率桶（以及动态 Token 裁剪等变长序列算法）会反复触发重编译（recompile），严重污染测速结果；② `torch.compile` 属于与算法正交的通用图编译优化，统一关闭才能保证各成员加速比纯净反映算法本身收益。
 - **禁止在 `generate` / `denoise_step` / `denoise_loop` 中做隐藏的 `torch.cuda.synchronize()` 或 `.item()` 频繁拉回 CPU**：这不仅会严重拖慢自身速度，还会破坏 `StageProfiler` 的无阻塞设计（若确实需要标量判断，尽量只在步边界执行并接受其真实耗时计入 `denoise_ms`）。
 
 ### 2. 状态管理与自定义打点规范
@@ -158,7 +159,7 @@ benchmark:
 
 ### 3. 运行环境与测速纪律
 - **独占单卡串行测速**：在远程 RTX 4090 (48GB) 主机上跑正式基准（`subset` / `full`）时，必须独占 GPU、串行执行，禁止同时跑训练/评测/其他推理任务。
-- **强制预热**：正式计时前必须经过 `warmup_runs: 3` 轮无计时预热（特别是开启 `torch.compile`、SageAttention/FlashAttention 或自定义 Triton Kernel 的方法，首次编译耗时绝不能混入样本统计）。
+- **强制预热**：正式计时前必须经过 `warmup_runs: 3` 轮无计时预热（特别是使用 SageAttention/FlashAttention 或自定义 Triton Kernel 的方法，首次核函数初始化/JIT 编译耗时绝不能混入样本统计）。
 - **加速比计算口径**：
   - $\text{E2E Speedup} = \frac{\text{Baseline Mean } \texttt{total\_ms}}{\text{Method Mean } \texttt{total\_ms}}$
   - $\text{Denoise Speedup} = \frac{\text{Baseline Mean } \texttt{denoise\_ms}}{\text{Method Mean } \texttt{denoise\_ms}}$
