@@ -1,14 +1,17 @@
-# slh 个人加速方法配置（自动继承 ../baseline.yaml 的所有未覆盖基准参数）
 _base_: "../baseline.yaml"
-
-experiment_name: "slh_accel"
+experiment_name: "slh_seacache_kv_pool"
 
 method:
-  name: "slh"                       # 自动加载 src/methods/slh/adapter.py 中的 Adapter
+  name: "slh"
   params:
-    # 在此添加你自己的算法超参数，例如阈值、跳步区间、稀疏率等
-    example_param: 1.0
-
-# 如你的方法需要修改 pipeline / scheduler / attention / cache 等公共配置，直接在下方按需覆盖即可：
-# pipeline:
-#   num_inference_steps: 25
+    # Tune on separate Kontext samples to reach an average refresh ratio near 30%.
+    threshold: 0.3
+    power_exp: 2.0
+    # 0 selects the SeaCache control. Step numbers in logs and overrides are 1-based.
+    pool_early_steps: 10
+    pool_reference: true
+    # null forces the first full-resolution step after the pooling window.
+    # Set to 11 explicitly on the unpooled control for a matched replay.
+    force_refresh_step: null
+    # A per_sample_perf.jsonl from the same dataset/split, or null for online SeaCache.
+    replay_log: null
