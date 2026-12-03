@@ -17,10 +17,12 @@ flux1-kontext-accel/
 │       ├── slh.yaml
 │       └── ljw.yaml
 ├── docs/
+│   ├── SETUP_AND_DOWNLOAD.md        # 新手/Agent 必读：环境配置、HF 镜像下载模型/数据集、路径对接与冒烟验收
 │   ├── COLLABORATION.md             # 必读：多人 Git 分支开发、修改边界与合并指南
 │   ├── DESIGN.md                    # 核心 Pipeline 引擎设计与 Adapter 交互契约说明
 │   ├── PROFILING_AND_CONSTRAINTS.md # L1/L2/L3 三级测速规范、落盘格式与成员开发约束
 │   └── EVAL_METRICS.md              # Kontext-Bench 与 PIE-Bench++ 全部画质/编辑指标规范
+├── requirements.txt                 # Python 依赖清单（适配 RTX 4090 / Ubuntu 22.04）
 ├── src/
 │   ├── config.py                    # 支持 _base_ 继承与点号覆盖的 YAML 加载器
 │   ├── engine/                      # 核心推理底座（builder / kontext_runner / L1-L3 profiler）

@@ -4,6 +4,14 @@ This repository (`flux1-kontext-accel`) is a 4-member collaborative framework (`
 
 Follow the rules below strictly whenever assisting with algorithm development in this repository.
 
+> **Mandatory First Step — Read `docs/` Before Writing Any Code**:
+> Before designing, modifying, or running anything in this repository, read the relevant documentation under `docs/`:
+> - [`docs/COLLABORATION.md`](docs/COLLABORATION.md): Git branch rules, file isolation boundaries, and merge workflow.
+> - [`docs/DESIGN.md`](docs/DESIGN.md): `KontextEngine` 4-stage pipeline architecture and `BaseAdapter` hook contracts.
+> - [`docs/PROFILING_AND_CONSTRAINTS.md`](docs/PROFILING_AND_CONSTRAINTS.md): L1/L2/L3 profiling rules, fair benchmarking red lines, and custom timing hooks.
+> - [`docs/EVAL_METRICS.md`](docs/EVAL_METRICS.md): Locked evaluation backbones (`CLIP ViT-L/14`, `DINOv2 ViT-B/14`, `LPIPS-alex`) and metrics definitions.
+> - [`docs/SETUP_AND_DOWNLOAD.md`](docs/SETUP_AND_DOWNLOAD.md): Environment setup (`requirements.txt`), HF mirror download for models & benchmarks, local path env vars (`FLUX_KONTEXT_MODEL_PATH`, `CLIP_MODEL_PATH`, `DINOV2_MODEL_PATH`), and end-to-end smoketest verification.
+
 ---
 
 ## 1. Current Project Status (Shared Benchmarks & Evaluation Implemented)
