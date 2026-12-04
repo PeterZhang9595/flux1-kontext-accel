@@ -4,17 +4,17 @@ import json
 import math
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
 from src.methods.base import BaseAdapter, DenoiseContext
-from src.methods.slh.attention import ImageGrid, PooledKVProcessor, PoolingLayout, PoolingState
+from src.methods.slh.attention import AttentionPlan, ImageGrid, PooledKVProcessor, PoolingLayout, PoolingState
 from src.methods.slh.core import SeaFilter, relative_l1
 
 
 class Adapter(BaseAdapter):
-    """SeaCache for Kontext with optional K/V pooling on early refreshes."""
+    """SeaCache with early uniform K/V pooling and optional late windowed attention."""
 
     name = "slh"
 
@@ -23,17 +23,26 @@ class Adapter(BaseAdapter):
         self.threshold = float(self.params.get("threshold", 0.3))
         self.power_exp = float(self.params.get("power_exp", 2.0))
         self.pool_steps = int(self.params.get("pool_early_steps", 10))
+        self.pooling_mode = self.params.get("pooling_mode", "uniform")
         self.pool_reference = bool(self.params.get("pool_reference", True))
+        self.window_batch_size = int(self.params.get("window_batch_size", 16))
+        if self.window_batch_size < 1:
+            raise ValueError("window_batch_size must be positive.")
+        if self.pooling_mode not in ("uniform", "windowed"):
+            raise ValueError("pooling_mode must be 'uniform' or 'windowed'.")
         force_step = self.params.get("force_refresh_step")
-        self.force_step = int(force_step) if force_step is not None else self.pool_steps + 1
+        self.force_step = int(force_step) if force_step is not None else None
         if not math.isfinite(self.threshold) or self.threshold < 0:
             raise ValueError("SeaCache threshold must be finite and nonnegative.")
         if not math.isfinite(self.power_exp) or self.power_exp <= 0:
             raise ValueError("SEA power_exp must be finite and positive.")
-        if self.pool_steps < 0 or self.force_step < 1:
+        if self.pool_steps < 0 or (self.force_step is not None and self.force_step < 1):
             raise ValueError("pool_early_steps must be nonnegative and force_refresh_step must be positive.")
-        if self.pool_steps and self.force_step != self.pool_steps + 1:
-            raise ValueError("The full-resolution refresh must immediately follow the pooling window.")
+        if self.pooling_mode == "uniform" and self.pool_steps:
+            transition_step = self.pool_steps + 1
+            if self.force_step is not None and self.force_step != transition_step:
+                raise ValueError("The full-resolution refresh must immediately follow the uniform pooling window.")
+            self.force_step = transition_step
 
         self._replay_rows: dict[str, dict[str, Any]] = {}
         self._replay_log = self.params.get("replay_log")
@@ -68,9 +77,9 @@ class Adapter(BaseAdapter):
 
     def _reset_sample(self) -> None:
         self._pool.layout = None
-        self._pool.key_rotary = None
-        self._pool.text_length = 0
-        self._pool_rotary: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pool.plan = None
+        self._pool.use_windows = False
+        self._pool_plans: dict[str, AttentionPlan] = {}
         self._sample_id: str | None = None
         self._sample_seed: int | None = None
         self._sea_filter: SeaFilter | None = None
@@ -81,6 +90,7 @@ class Adapter(BaseAdapter):
         self._residuals: dict[str, torch.Tensor] = {}
         self._refresh_steps: list[int] = []
         self._pooled_steps: list[int] = []
+        self._windowed_steps: list[int] = []
         self._skipped_steps = 0
         self._fallback_steps = 0
 
@@ -115,7 +125,11 @@ class Adapter(BaseAdapter):
         if self.pool_steps:
             reference_ids = ctx.latent_ids[target.size :]
             grids = (target, ImageGrid.from_ids(reference_ids)) if len(reference_ids) else (target,)
-            self._pool.layout = PoolingLayout.create(ctx.latent_ids, grids, self.pool_reference)
+            if self.pooling_mode == "windowed" and self.pool_steps + 1 < len(ctx.timesteps):
+                self._pool.layout = PoolingLayout.windowed(ctx.latent_ids, grids, self.window_batch_size)
+            else:
+                pool_reference = self.pooling_mode == "windowed" or self.pool_reference
+                self._pool.layout = PoolingLayout.uniform(ctx.latent_ids, grids, pool_reference)
 
     @staticmethod
     def _embed(
@@ -139,7 +153,7 @@ class Adapter(BaseAdapter):
         pooled_text: torch.Tensor,
         text_ids: torch.Tensor,
         branch: str,
-        pooled: bool,
+        attention_mode: Literal["full", "uniform", "windowed"],
     ) -> torch.Tensor:
         transformer = ctx.pipe.transformer
         target_length = ctx.latents.shape[1]
@@ -154,13 +168,12 @@ class Adapter(BaseAdapter):
             self._residuals[branch] = args[0][:, :target_length] - embedded_target
 
         layout = self._pool.layout
-        if pooled:
+        if attention_mode != "full":
             assert layout is not None
-            if branch not in self._pool_rotary:
-                key_ids = torch.cat([text_ids.float(), layout.image_key_ids], dim=0)
-                self._pool_rotary[branch] = transformer.pos_embed(key_ids)
-            self._pool.text_length = prompt.shape[1]
-            self._pool.key_rotary = self._pool_rotary[branch]
+            if branch not in self._pool_plans:
+                self._pool_plans[branch] = layout.plan(text_ids, transformer.pos_embed)
+            self._pool.plan = self._pool_plans[branch]
+            self._pool.use_windows = attention_mode == "windowed"
 
         embedding_hook = transformer.x_embedder.register_forward_hook(capture_embedding)
         residual_hook = transformer.norm_out.register_forward_pre_hook(capture_residual)
@@ -179,7 +192,8 @@ class Adapter(BaseAdapter):
         finally:
             embedding_hook.remove()
             residual_hook.remove()
-            self._pool.key_rotary = None
+            self._pool.plan = None
+            self._pool.use_windows = False
         return velocity[:, :target_length]
 
     def _reuse(
@@ -229,13 +243,19 @@ class Adapter(BaseAdapter):
                 self._indicator = indicator
                 del modulated, hidden, temb
 
-        # Keep the final step at full resolution, including short smoke runs.
-        pooled = refresh and step <= self.pool_steps and step < total_steps
+        attention_mode: Literal["full", "uniform", "windowed"] = "full"
         if refresh:
             cond_embedding = None
             self._distance = 0.0
             self._refresh_steps.append(step)
-            if pooled:
+            # The last step always refreshes with full attention.
+            if step < total_steps:
+                if step <= self.pool_steps:
+                    attention_mode = "uniform"
+                elif self.pool_steps > 0 and self.pooling_mode == "windowed":
+                    attention_mode = "windowed"
+                    self._windowed_steps.append(step)
+            if attention_mode != "full":
                 self._pooled_steps.append(step)
             noisy_input = (
                 torch.cat([latents, ctx.image_latents], dim=1) if ctx.image_latents is not None else latents
@@ -248,7 +268,7 @@ class Adapter(BaseAdapter):
             if refresh:
                 velocity = self._refresh(
                     ctx, noisy_input, model_timestep, ctx.prompt_embeds, ctx.pooled_prompt_embeds,
-                    ctx.text_ids, "cond", pooled,
+                    ctx.text_ids, "cond", attention_mode,
                 )
             else:
                 if cond_embedding is None:
@@ -260,7 +280,7 @@ class Adapter(BaseAdapter):
                 if refresh:
                     negative_velocity = self._refresh(
                         ctx, noisy_input, model_timestep, ctx.negative_prompt_embeds,
-                        ctx.negative_pooled_prompt_embeds, ctx.negative_text_ids, "uncond", pooled,
+                        ctx.negative_pooled_prompt_embeds, ctx.negative_text_ids, "uncond", attention_mode,
                     )
                 else:
                     negative_embedding = self._embed(ctx, latents, model_timestep, ctx.negative_pooled_prompt_embeds)
@@ -275,6 +295,7 @@ class Adapter(BaseAdapter):
         metrics = {
             "refresh_steps": self._refresh_steps,
             "pooled_refresh_steps": self._pooled_steps,
+            "windowed_refresh_steps": self._windowed_steps,
             "skipped_steps": self._skipped_steps,
             "refresh_ratio": (len(self._refresh_steps) + self._fallback_steps) / max(total, 1),
             "fallback_steps": self._fallback_steps,

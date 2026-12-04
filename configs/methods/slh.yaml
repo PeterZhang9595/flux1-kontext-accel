@@ -1,5 +1,5 @@
 _base_: "../baseline.yaml"
-experiment_name: "slh_seacache_kv_pool"
+experiment_name: "slh_seacache_two_stage_kv"
 
 method:
   name: "slh"
@@ -7,11 +7,17 @@ method:
     # Tune on separate Kontext samples to reach an average refresh ratio near 30%.
     threshold: 0.3
     power_exp: 2.0
-    # 0 selects the SeaCache control. Step numbers in logs and overrides are 1-based.
+    # Both modes use uniform 2x2 pooling on early refreshes.
+    # windowed later retains original K/V in the local 8x8 window and its
+    # neighbors, with 2x2 pooling elsewhere. uniform later uses full attention.
+    pooling_mode: windowed
+    # In windowed mode, the next refresh after this window uses sparse attention.
+    # The final step always uses full attention.
+    # 0 runs SeaCache without K/V pooling.
     pool_early_steps: 10
-    pool_reference: true
-    # null forces the first full-resolution step after the pooling window.
-    # Set to 11 explicitly on the unpooled control for a matched replay.
+    # Maximum windows per parallel SDPA batch on the 48GB host (image batch 1).
+    window_batch_size: 16
+    # Optional additional refresh step for windowed mode. null uses the mode default.
     force_refresh_step: null
     # A per_sample_perf.jsonl from the same dataset/split, or null for online SeaCache.
     replay_log: null
