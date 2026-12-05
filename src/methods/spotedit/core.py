@@ -1,5 +1,7 @@
 """
-SpotEdit 核心配置与单样本运行态容器（Phase 1：严格对齐 SpotEdit 论文 arXiv:2512.22323）。
+SpotEdit 核心配置与单样本运行态容器：
+- Phase 1 基线参数严格对齐 SpotEdit 论文 (arXiv:2512.22323)；
+- SpotEdit+ 增强开关默认全部关闭 (`False`)，保证 `spotedit.yaml` 基线行为 100% 纯净解耦。
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import torch
 
 @dataclass
 class SpotEditConfig:
-    """SpotEdit 算法超参数结构（从 `configs/methods/spotedit.yaml` 的 `method.params` 解析）。"""
+    """SpotEdit / SpotEdit+ 算法超参数结构（从 YAML `method.params` 解析）。"""
 
     # --- 1. SpotSelector（编辑区感知路由） ---
     judge_method: str = "LPIPS"  # "LPIPS" | "LPIPS_kmeans" | "L4" | "cosine"
@@ -39,6 +41,18 @@ class SpotEditConfig:
     boundary_smoothing: bool = False
     boundary_smoothing_lambda: float = 0.80
     sigma_eps: float = 1.0e-5
+
+    # --- 5. SpotEdit+ 增强模块开关（默认全关，与 Phase 1 基线严格解耦） ---
+    # 5a) 生成区裁剪与条件图 KV 复用解耦 + 全局编辑自适应门控 (Global-Edit Gate -> Cond-Only Mode)
+    decouple_cond_reuse: bool = False
+    global_edit_gate: bool = False
+    max_edit_ratio: float = 0.65
+    global_gate_quantile: float = 0.25
+    global_gate_tau: float = 0.12
+
+    # 5b) Reset-Synced 区间级掩码复用 + 循环外预切片 RoPE 跨步广播
+    reset_synced_select: bool = False
+    preslice_rope_broadcast: bool = False
 
     @classmethod
     def from_params(cls, params: dict[str, Any] | None) -> "SpotEditConfig":
@@ -66,6 +80,13 @@ class SpotEditConfig:
             boundary_smoothing=bool(p.get("boundary_smoothing", False)),
             boundary_smoothing_lambda=float(p.get("boundary_smoothing_lambda", 0.80)),
             sigma_eps=float(p.get("sigma_eps", 1.0e-5)),
+            decouple_cond_reuse=bool(p.get("decouple_cond_reuse", False)),
+            global_edit_gate=bool(p.get("global_edit_gate", False)),
+            max_edit_ratio=float(p.get("max_edit_ratio", 0.65)),
+            global_gate_quantile=float(p.get("global_gate_quantile", 0.25)),
+            global_gate_tau=float(p.get("global_gate_tau", 0.12)),
+            reset_synced_select=bool(p.get("reset_synced_select", False)),
+            preslice_rope_broadcast=bool(p.get("preslice_rope_broadcast", False)),
         )
         cfg._validate()
         return cfg
@@ -84,6 +105,19 @@ class SpotEditConfig:
             raise ValueError(f"Unsupported reuse_mode '{self.reuse_mode}'. Choose from {sorted(valid_reuse)}.")
         if not (0.0 < self.threshold_decay < 1.0):
             raise ValueError(f"threshold_decay must be in (0, 1), got {self.threshold_decay}.")
+        if not (0.0 < self.max_edit_ratio <= 1.0):
+            raise ValueError(f"max_edit_ratio must be in (0, 1], got {self.max_edit_ratio}.")
+        if not (0.0 <= self.global_gate_quantile <= 1.0):
+            raise ValueError(f"global_gate_quantile must be in [0, 1], got {self.global_gate_quantile}.")
+
+    @property
+    def is_plus_enabled(self) -> bool:
+        return bool(
+            self.decouple_cond_reuse
+            or self.global_edit_gate
+            or self.reset_synced_select
+            or self.preslice_rope_broadcast
+        )
 
     def resolve_reset_steps(self, total_steps: int) -> set[int]:
         """解析当前总步数下的全量重置步索引集合。"""
@@ -121,6 +155,11 @@ class SpotEditState:
     judge: Any | None = None
 
     # --- 当前去噪步控制信号（每步在 denoise_loop 顶层统一写入，57 层只读无同步） ---
+    # step_mode:
+    #   "full"      -> 全序列计算并缓存 K/V（Initial / Reset / 基线全编辑回退）
+    #   "sparse"    -> 局部编辑区裁剪 + 条件图跳过 + SpotFusion KV 融合
+    #   "cond_only" -> SpotEdit+ 全局编辑解耦模式：生成区 100% 自由演化，仅跳过静态条件图并复用其 KV
+    step_mode: str = "full"
     is_sparse_step: bool = False
     skip_cond_tokens: bool = True
     spotfusion_enabled: bool = True
@@ -140,10 +179,14 @@ class SpotEditState:
     skipped_steps: int = 0
     full_steps: int = 0
     sparse_steps: int = 0
+    cond_only_steps: int = 0
     reset_steps_executed: int = 0
+    selector_evals: int = 0
+    global_gate_triggers: int = 0
     extra_stats: dict[str, Any] = field(default_factory=dict)
 
     def clear_step_tensors(self) -> None:
+        self.step_mode = "full"
         self.is_sparse_step = False
         self.uncached_latent_idx = None
         self.query_rope_idx = None
@@ -162,7 +205,10 @@ class SpotEditState:
         self.skipped_steps = 0
         self.full_steps = 0
         self.sparse_steps = 0
+        self.cond_only_steps = 0
         self.reset_steps_executed = 0
+        self.selector_evals = 0
+        self.global_gate_triggers = 0
         self.extra_stats.clear()
 
         for proc in self.processors:

@@ -1,0 +1,21 @@
+# ==============================================================================
+# SpotEdit+ 轻量增强配置（继承同目录 ./spotedit.yaml 论文基线的全部超参数）
+# 保持原 spotedit.yaml 零改动，方便通过不同 --config 与 --tag 直接横向对比
+# ==============================================================================
+_base_: "./spotedit.yaml"
+
+experiment_name: "spotedit_plus_g0p65_q0p12"
+
+method:
+  name: "spotedit"                    # 复用 src/methods/spotedit/adapter.py，通过下方开关激活 plus.py
+  params:
+    # --- 改进 1：生成区裁剪与条件图 KV 复用解耦 + 全局编辑自适应门控 ---
+    decouple_cond_reuse: true         # 生成区 100% 演化时，依然跳过 4096 个静态 image_latents 的 QKV+FFN
+    global_edit_gate: true            # 开启双判据任务感知门控（识别 global / style_ref / character_ref）
+    max_edit_ratio: 0.65              # 判据 A：活跃编辑 Token 占比 > 0.65 触发 Cond-Only 模式
+    global_gate_quantile: 0.25        # 判据 B：全图 Token 分数低分位点 q = 25%
+    global_gate_tau: 0.12             # 判据 B 阈值：q25 > 0.12（背景普遍偏移）触发 Cond-Only 模式
+
+    # --- 改进 2：Reset-Synced 区间级掩码复用 + 循环外预切片 RoPE 广播 ---
+    reset_synced_select: true         # 50 步仅在 step 4 及 4 次 Reset 后首步共跑 5 次 VAE-LPIPS，区间内固定复用
+    preslice_rope_broadcast: true     # 掩码更新时循环外一次性预切 query_rotary_emb，跨步广播至 57 层 Attention

@@ -228,7 +228,7 @@ def compute_token_edit_scores(
 
 
 @torch.no_grad()
-def select_reuse_tokens(
+def select_reuse_tokens_with_scores(
     x0_pred: torch.Tensor,
     image_latents: torch.Tensor,
     *,
@@ -243,11 +243,12 @@ def select_reuse_tokens(
     dilation_radius: int = 0,
     min_threshold: float = 1.0e-4,
     threshold_decay: float = 0.5,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    执行 SpotSelector 判定并返回 `(reuse_mask, uncached_idx)`：
+    执行 SpotSelector 判定并返回 `(reuse_mask, uncached_idx, scores)`：
     - `reuse_mask`: `[N]` bool，True 表示未编辑背景 Token（复用跳过）
     - `uncached_idx`: `[N_edit]` long，需送入 DiT 重算的活跃编辑区 Token 下标（含防全复用保护）
+    - `scores`: `[N]` float，每个 Token 的原始感知差异分数（供 SpotEdit+ 全局门控直接复用）
     """
     scores = compute_token_edit_scores(
         x0_pred,
@@ -291,6 +292,42 @@ def select_reuse_tokens(
         reuse_mask = torch.zeros_like(reuse_mask, dtype=torch.bool)
         uncached_idx = torch.arange(scores.numel(), device=scores.device, dtype=torch.long)
 
+    return reuse_mask, uncached_idx, scores
+
+
+@torch.no_grad()
+def select_reuse_tokens(
+    x0_pred: torch.Tensor,
+    image_latents: torch.Tensor,
+    *,
+    h_tok: int,
+    w_tok: int,
+    height: int,
+    width: int,
+    vae_scale_factor: int,
+    threshold: float,
+    method: str,
+    judge: FluxVAETokenJudge | None,
+    dilation_radius: int = 0,
+    min_threshold: float = 1.0e-4,
+    threshold_decay: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Phase 1 基线兼容入口：返回 `(reuse_mask, uncached_idx)`。"""
+    reuse_mask, uncached_idx, _ = select_reuse_tokens_with_scores(
+        x0_pred,
+        image_latents,
+        h_tok=h_tok,
+        w_tok=w_tok,
+        height=height,
+        width=width,
+        vae_scale_factor=vae_scale_factor,
+        threshold=threshold,
+        method=method,
+        judge=judge,
+        dilation_radius=dilation_radius,
+        min_threshold=min_threshold,
+        threshold_decay=threshold_decay,
+    )
     return reuse_mask, uncached_idx
 
 

@@ -1,11 +1,7 @@
 """
-SpotEdit 推理加速方法适配器（Phase 1 基线复现，对应 `configs/methods/spotedit.yaml`）。
-
-严格实现 SpotEdit 论文 (arXiv:2512.22323) 四大核心机制：
-1. SpotSelector：基于一步预测 `x0_pred` 与 FLUX VAE Decoder 前 3 层的 Token 级感知路由；
-2. Input Slicing & Condition Skipping：稀疏步同时裁剪非编辑区 Latent 并 100% 跳过静态条件图 Token；
-3. SpotFusion & Periodic Reset：57 层非对称注意力 + `cos^2(pi/2 * sigma_t)` 动态 KV 融合 + 周期全量重置；
-4. Velocity Writeback：复用区赋予直达源图的精确流场速度 `v = (x_t - z_src) / sigma_t`，消除接缝。
+SpotEdit / SpotEdit+ 推理加速方法适配器：
+- `configs/methods/spotedit.yaml`      -> 运行 Phase 1 论文纯净基线（所有增强开关默认关闭）；
+- `configs/methods/spotedit_plus.yaml` -> 按需挂载 `plus.py` 中的两项轻量增强（与基线完全解耦）。
 """
 
 from __future__ import annotations
@@ -20,15 +16,21 @@ from diffusers.models.transformers.transformer_flux import FluxAttention
 from src.methods.base import BaseAdapter, DenoiseContext
 from src.methods.spotedit.attention import SpotFusionAttnProcessor
 from src.methods.spotedit.core import SpotEditConfig, SpotEditState
+from src.methods.spotedit.plus import (
+    IntervalExecPlan,
+    build_interval_exec_plan,
+    precompute_full_rotary_emb,
+    should_recompute_mask,
+)
 from src.methods.spotedit.selector import (
     FluxVAETokenJudge,
     boundary_aware_smoothing,
-    select_reuse_tokens,
+    select_reuse_tokens_with_scores,
 )
 
 
 class Adapter(BaseAdapter):
-    """SpotEdit 动态 Token 裁剪与 KV 融合适配器。"""
+    """SpotEdit / SpotEdit+ 动态 Token 裁剪与 KV 融合适配器。"""
 
     name = "spotedit"
 
@@ -123,13 +125,20 @@ class Adapter(BaseAdapter):
             if image_n > 0
             else None
         )
+        # SpotEdit+ 预切 RoPE：在循环外一次性算好全长 2D RoPE，供区间首步直接切片广播
+        full_rotary_emb = (
+            precompute_full_rotary_emb(pipe.transformer, ctx.text_ids, ctx.latent_ids)
+            if scfg.preslice_rope_broadcast
+            else None
+        )
 
         last_x0_pred: torch.Tensor | None = None
         last_noise_pred: torch.Tensor | None = None
         final_reuse_mask: torch.Tensor | None = None
+        current_plan: IntervalExecPlan | None = None
 
         sum_active_latent_tokens = 0
-        sum_reused_OnSparse_tokens = 0
+        sum_reused_on_sparse_tokens = 0
         sum_active_total_seq_tokens = 0
 
         for step_idx, t in enumerate(timesteps):
@@ -141,7 +150,6 @@ class Adapter(BaseAdapter):
             step_prof = profiler.step(step_idx) if profiler is not None else nullcontext()
 
             with step_prof:
-                state.step_query_rotary_emb = None
                 is_reset_step = step_idx in reset_set
                 force_full = (
                     step_idx < scfg.initial_steps
@@ -151,62 +159,102 @@ class Adapter(BaseAdapter):
                 )
 
                 if force_full:
+                    current_plan = None
                     state.clear_step_tensors()
                     state.active_latent_n = latent_n
                     state.active_image_n = image_n
                     if is_reset_step:
                         state.reset_steps_executed += 1
                 else:
-                    sel_prof = (
-                        profiler.stage("method_spot_select_ms", category="denoise_breakdown")
-                        if profiler is not None
-                        else nullcontext()
+                    need_select = should_recompute_mask(
+                        step_idx,
+                        initial_steps=scfg.initial_steps,
+                        reset_set=reset_set,
+                        current_plan=current_plan,
+                        reset_synced_select=scfg.reset_synced_select,
                     )
-                    with sel_prof:
-                        reuse_mask, uncached_idx = select_reuse_tokens(
-                            last_x0_pred,
-                            image_latents,
-                            h_tok=h_tok,
-                            w_tok=w_tok,
-                            height=ctx.height,
-                            width=ctx.width,
-                            vae_scale_factor=vae_scale,
-                            threshold=scfg.threshold,
-                            method=scfg.judge_method,
-                            judge=state.judge,
-                            dilation_radius=scfg.dilation_radius,
-                            min_threshold=scfg.min_threshold,
-                            threshold_decay=scfg.threshold_decay,
+                    if need_select:
+                        sel_prof = (
+                            profiler.stage("method_spot_select_ms", category="denoise_breakdown")
+                            if profiler is not None
+                            else nullcontext()
                         )
-                        n_edit = int(uncached_idx.numel())
-                        if n_edit < latent_n:
-                            state.is_sparse_step = True
-                            state.active_latent_n = n_edit
-                            state.active_image_n = 0 if scfg.skip_cond_tokens else image_n
-                            state.uncached_latent_idx = uncached_idx
-                            state.fusion_alpha = scfg.compute_fusion_alpha(sigma)
+                        with sel_prof:
+                            state.selector_evals += 1
+                            reuse_mask, uncached_idx, scores = select_reuse_tokens_with_scores(
+                                last_x0_pred,
+                                image_latents,
+                                h_tok=h_tok,
+                                w_tok=w_tok,
+                                height=ctx.height,
+                                width=ctx.width,
+                                vae_scale_factor=vae_scale,
+                                threshold=scfg.threshold,
+                                method=scfg.judge_method,
+                                judge=state.judge,
+                                dilation_radius=scfg.dilation_radius,
+                                min_threshold=scfg.min_threshold,
+                                threshold_decay=scfg.threshold_decay,
+                            )
+                            current_plan = build_interval_exec_plan(
+                                reuse_mask=reuse_mask,
+                                uncached_idx=uncached_idx,
+                                scores=scores,
+                                text_n=text_n,
+                                latent_n=latent_n,
+                                image_n=image_n,
+                                text_rope_idx=text_rope_idx,
+                                cond_rope_idx=cond_rope_idx,
+                                skip_cond_tokens=scfg.skip_cond_tokens,
+                                decouple_cond_reuse=scfg.decouple_cond_reuse,
+                                global_edit_gate=scfg.global_edit_gate,
+                                judge_method=scfg.judge_method,
+                                max_edit_ratio=scfg.max_edit_ratio,
+                                global_gate_quantile=scfg.global_gate_quantile,
+                                global_gate_tau=scfg.global_gate_tau,
+                                preslice_rope_broadcast=scfg.preslice_rope_broadcast,
+                                full_rotary_emb=full_rotary_emb,
+                            )
+                            if current_plan.gate_triggered:
+                                state.global_gate_triggers += 1
+                            if current_plan.reuse_mask is not None:
+                                final_reuse_mask = current_plan.reuse_mask
 
-                            lat_rope_idx = uncached_idx + text_n
-                            if state.active_image_n > 0 and cond_rope_idx is not None:
-                                state.query_rope_idx = torch.cat([text_rope_idx, lat_rope_idx, cond_rope_idx], dim=0)
-                            else:
-                                state.query_rope_idx = torch.cat([text_rope_idx, lat_rope_idx], dim=0)
-                            final_reuse_mask = reuse_mask
-                        else:
-                            # 所有生成 Token 均需重算时回退为全量步，顺带刷新 KV 缓存
-                            state.clear_step_tensors()
-                            state.active_latent_n = latent_n
-                            state.active_image_n = image_n
+                    assert current_plan is not None
+                    if current_plan.mode == "full":
+                        state.clear_step_tensors()
+                        state.active_latent_n = latent_n
+                        state.active_image_n = image_n
+                    elif current_plan.mode == "cond_only":
+                        state.step_mode = "cond_only"
+                        state.is_sparse_step = False
+                        state.active_latent_n = latent_n
+                        state.active_image_n = 0
+                        state.uncached_latent_idx = None
+                        state.query_rope_idx = None
+                        state.step_query_rotary_emb = current_plan.query_rotary_emb
+                    else:
+                        state.step_mode = "sparse"
+                        state.is_sparse_step = True
+                        state.active_latent_n = current_plan.active_latent_n
+                        state.active_image_n = current_plan.active_image_n
+                        state.uncached_latent_idx = current_plan.uncached_latent_idx
+                        state.query_rope_idx = current_plan.query_rope_idx
+                        state.step_query_rotary_emb = current_plan.query_rotary_emb
+                        state.fusion_alpha = scfg.compute_fusion_alpha(sigma)
 
-                # 构造送入 DiT 的紧凑输入序列
-                if state.is_sparse_step:
+                # 构造送入 DiT 的输入序列
+                if state.step_mode == "sparse":
                     uncached_latents = latents.index_select(1, state.uncached_latent_idx)
                     if state.active_image_n > 0 and image_latents is not None:
                         latent_model_input = torch.cat([uncached_latents, image_latents], dim=1)
                     else:
                         latent_model_input = uncached_latents
                     state.sparse_steps += 1
-                    sum_reused_OnSparse_tokens += latent_n - state.active_latent_n
+                    sum_reused_on_sparse_tokens += latent_n - state.active_latent_n
+                elif state.step_mode == "cond_only":
+                    latent_model_input = latents
+                    state.cond_only_steps += 1
                 else:
                     latent_model_input = (
                         torch.cat([latents, image_latents], dim=1) if image_latents is not None else latents
@@ -236,6 +284,14 @@ class Adapter(BaseAdapter):
                             joint_attention_kwargs=ctx.joint_attention_kwargs,
                             return_dict=False,
                         )[0]
+                    # 若未开启循环外预切 RoPE，但开启了区间掩码复用，缓存首层懒切片供区间后续步直接复用
+                    if (
+                        scfg.reset_synced_select
+                        and current_plan is not None
+                        and current_plan.query_rotary_emb is None
+                        and state.step_query_rotary_emb is not None
+                    ):
+                        current_plan.query_rotary_emb = state.step_query_rotary_emb
 
                 wb_prof = (
                     profiler.stage("method_spot_writeback_ms", category="denoise_breakdown")
@@ -243,7 +299,7 @@ class Adapter(BaseAdapter):
                     else nullcontext()
                 )
                 with wb_prof:
-                    if state.is_sparse_step:
+                    if state.step_mode == "sparse":
                         pred_edit = noise_pred[:, : state.active_latent_n]
                         if scfg.reuse_mode == "velocity" and image_latents is not None:
                             safe_sigma = max(sigma, scfg.sigma_eps)
@@ -290,10 +346,13 @@ class Adapter(BaseAdapter):
             {
                 "full_steps": state.full_steps,
                 "sparse_steps": state.sparse_steps,
+                "cond_only_steps": state.cond_only_steps,
                 "reset_steps_executed": state.reset_steps_executed,
+                "selector_evals": state.selector_evals,
+                "global_gate_triggers": state.global_gate_triggers,
                 "token_keep_ratio": round(sum_active_latent_tokens / total_lat_budget, 4),
                 "sparse_latent_reuse_ratio": (
-                    round(sum_reused_OnSparse_tokens / sparse_lat_budget, 4) if state.sparse_steps > 0 else 0.0
+                    round(sum_reused_on_sparse_tokens / sparse_lat_budget, 4) if state.sparse_steps > 0 else 0.0
                 ),
                 "total_seq_keep_ratio": round(sum_active_total_seq_tokens / total_seq_budget, 4),
             }

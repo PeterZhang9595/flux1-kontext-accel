@@ -1,6 +1,9 @@
 """
 SpotFusion 注意力处理器：统一接管 FLUX.1-Kontext 的 19 层双流与 38 层单流 `FluxAttention`。
-实现「稀疏活跃 Query × 全长动态融合 Cached KV」非对称注意力，全程零 `.item()` / `.any()` CPU-GPU 同步。
+通过 `state.step_mode` 清晰分发三种执行态，全程零 `.item()` / `.any()` CPU-GPU 同步：
+- `"full"`      : 全序列计算并缓存 K/V（Initial / Reset / 基线回退）
+- `"sparse"`    : 局部活跃编辑区裁剪 + 条件图跳过 + SpotFusion 动态 KV 融合（Phase 1 & SpotEdit+ 局部步）
+- `"cond_only"` : SpotEdit+ 解耦模式（生成区 100% 自由演化，仅跳过静态条件图并直接读取其缓存 KV）
 """
 
 from __future__ import annotations
@@ -31,12 +34,7 @@ _DISPATCH_SUPPORTS_PARALLEL = "parallel_config" in _DISPATCH_PARAMS or any(
 
 
 class SpotFusionAttnProcessor:
-    """
-    SpotEdit KV-Cache & SpotFusion 注意力处理器（兼容双流与单流块）：
-    - 全量步（Initial / Reset）：计算完整 `[Text | Latents | CondImage]` 序列，并在 RoPE 前缓存整层 K/V。
-    - 稀疏步（SpotEdit）：QKV 投影仅作用于 `[Text | EditedLatents]`；K/V 在缓存上原位更新编辑位，
-      并对未编辑位按论文公式 `alpha(t) = cos^2(pi/2 * sigma_t)` 动态融合条件图 KV 与生成缓存 KV。
-    """
+    """SpotEdit / SpotEdit+ 非对称 KV-Cache 与 SpotFusion 注意力处理器。"""
 
     _attention_backend = None
     _parallel_config = None
@@ -88,9 +86,10 @@ class SpotFusionAttnProcessor:
             value = torch.cat([encoder_value, value], dim=1)
 
         state = self.state
+        mode = state.step_mode
         query_rotary_emb = image_rotary_emb
 
-        if state.is_sparse_step:
+        if mode == "sparse":
             if self._cached_keys is None or self._cached_values is None:
                 raise RuntimeError(
                     "SpotFusionAttnProcessor encountered an empty KV cache on a sparse step. "
@@ -119,7 +118,7 @@ class SpotFusionAttnProcessor:
                 cond_k_cache.copy_(cond_k_fresh)
                 cond_v_cache.copy_(cond_v_fresh)
 
-            # 1) 将本步新计算的活跃编辑区 Token KV 写回运行缓存
+            # 1) 将本步新计算的活跃编辑区 Token KV 原位写回运行缓存
             lat_k_cache.index_copy_(1, uncached_idx, edit_lat_k)
             lat_v_cache.index_copy_(1, uncached_idx, edit_lat_v)
 
@@ -147,6 +146,31 @@ class SpotFusionAttnProcessor:
                         each.index_select(0, state.query_rope_idx) for each in image_rotary_emb
                     )
                 query_rotary_emb = state.step_query_rotary_emb
+
+        elif mode == "cond_only":
+            # SpotEdit+ 全局编辑解耦路径：key/value 已是连续的 [Text | FullFreshLatents]，零 scatter/gather
+            if self._cached_keys is None or self._cached_values is None:
+                raise RuntimeError(
+                    "SpotFusionAttnProcessor encountered an empty KV cache on a cond_only step. "
+                    "Ensure `initial_steps >= 1` so full-step KV states are cached first."
+                )
+
+            text_n = state.text_n
+            keep_n = text_n + state.latent_n
+            self._cached_keys[:, text_n:keep_n].copy_(key[:, text_n:keep_n])
+            self._cached_values[:, text_n:keep_n].copy_(value[:, text_n:keep_n])
+
+            if state.image_n > 0:
+                cond_k_cache = self._cached_keys[:, keep_n:]
+                cond_v_cache = self._cached_values[:, keep_n:]
+                key = torch.cat([key, cond_k_cache], dim=1)
+                value = torch.cat([value, cond_v_cache], dim=1)
+
+            if image_rotary_emb is not None:
+                if state.step_query_rotary_emb is None:
+                    state.step_query_rotary_emb = tuple(each[:keep_n] for each in image_rotary_emb)
+                query_rotary_emb = state.step_query_rotary_emb
+
         else:
             # 全量计算步（Initial / Reset）：在施加 RoPE 之前保存全序列 K/V
             self._cached_keys = key
