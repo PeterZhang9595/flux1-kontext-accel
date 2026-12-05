@@ -1,0 +1,32 @@
+# kama 个人加速方法配置（自动继承 ../baseline.yaml 的所有未覆盖基准参数）
+_base_: "../baseline.yaml"
+
+experiment_name: "kama_accel"
+
+method:
+  name: "kama"                       # 自动加载 src/methods/kama/adapter.py 中的 Adapter
+  params:
+    # 三个稠密锚点建立后，最多连续外推的步数
+    dense_warmup_steps: 3
+    max_predict_steps: 2
+    dense_audit_interval: 5
+
+    # 风险路由阈值
+    dense_risk_threshold: 0.35
+    region_risk_threshold: 0.10
+    enable_region_refresh: true
+    region_refresh_fraction: 0.25
+    tile_rows: 4
+    tile_cols: 4
+
+    # 双流 Block 的局部 MLP 缓存
+    enable_region_mlp_cache: true
+    mlp_cache_blocks: 4
+
+    # native SDPA 下的局部注意力 mask，默认关闭
+    # 该 mask 用于质量消融，不能替代真正的稀疏 CUDA/Flex 内核
+    hap_window: 0
+
+# 如你的方法需要修改 pipeline / scheduler / attention / cache 等公共配置，直接在下方按需覆盖即可：
+# pipeline:
+#   num_inference_steps: 25
