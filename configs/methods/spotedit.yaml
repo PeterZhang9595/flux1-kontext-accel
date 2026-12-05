@@ -1,0 +1,38 @@
+# ==============================================================================
+# SpotEdit Phase 1 论文基线复现配置 (arXiv:2512.22323)
+# 自动继承 ../baseline.yaml 的全部锁定基准参数（50 steps, guidance=2.5, match_input_bucket 等）
+# ==============================================================================
+_base_: "../baseline.yaml"
+
+experiment_name: "spotedit_paper_th0p20"
+
+method:
+  name: "spotedit"                  # 动态加载 src/methods/spotedit/adapter.py 中的 Adapter
+  params:
+    # 1. SpotSelector（编辑区感知路由）
+    judge_method: "LPIPS"           # "LPIPS" (论文固定阈值) | "LPIPS_kmeans" | "L4" | "cosine"
+    threshold: 0.20                 # 论文默认 FLUX Token 感知显著性阈值 tau = 0.20 (d < tau 判为未编辑背景)
+    vae_layers:                     # FLUX VAE Decoder 前 3 层浅层语义特征
+      - "conv_in"
+      - "mid_block"
+      - "up_blocks.0"
+    patch_size: 2                   # 对齐 FLUX 2x2 Latent Patch 池化粒度
+    dilation_radius: 0              # 编辑区形态学膨胀半径（Phase 1 基线保持 0）
+    min_threshold: 1.0e-4           # 防全复用安全下界（防止 0 个编辑 Token 进入 DiT）
+    threshold_decay: 0.5            # 触发防全复用保护时的单次阈值衰减系数
+
+    # 2. 步态调度与周期重置（Initial Warmup & Periodic KV Reset，基于 T=50 步）
+    initial_steps: 4                # 前 4 步 (step 0..3) 全量计算，建立编辑方向与初始 57 层 KV Cache
+    reset_steps: [13, 22, 31, 40]   # 周期全量刷新步（步距 9 均匀覆盖 50 步全程；若设 null 则可改用 reset_interval）
+    reset_interval: null            # 可选：当 reset_steps 为 null 时按固定步长自动生成重置步
+
+    # 3. 双重序列削减与 SpotFusion（动态条件引导 KV 融合）
+    skip_cond_tokens: true          # 稀疏步 100% 跳过 4096 个静态 image_latents 的 QKV 投影与 FFN 计算
+    spotfusion_enabled: true        # 开启 SpotFusion：按 alpha(t)=cos^2(pi/2 * sigma_t) 动态融合 K_cond 与 K_cache
+    fusion_schedule: "cosine_sq"    # "cosine_sq" (论文公式) | "linear" | "cache_only"
+
+    # 4. 非编辑区流场引导写回（Velocity Writeback）
+    reuse_mode: "velocity"          # "velocity": v_reuse = (x_t - z_src) / sigma_t 无接缝流向源图 | "overwrite"
+    boundary_smoothing: false       # 仅 reuse_mode="overwrite" 时可选开启边界平滑
+    boundary_smoothing_lambda: 0.80
+    sigma_eps: 1.0e-5               # 末尾极小噪声步数值保护下界
