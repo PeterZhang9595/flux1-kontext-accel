@@ -6,6 +6,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .rotary import rotate
+
 
 WINDOW_SIZE = 8
 
@@ -61,12 +63,13 @@ class ReferenceTiles:
     padded: bool
 
 
-@dataclass(frozen=True)
+@dataclass
 class AttentionPlan:
     text_length: int
     pooled_rotary: tuple[torch.Tensor, torch.Tensor]
     batches: tuple[WindowBatch, ...]
     key_log_counts: torch.Tensor | None = None
+    uniform_rotary: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass(frozen=True)
@@ -169,18 +172,18 @@ class PoolingLayout:
     def image_tokens(self) -> int:
         return sum(grid.size for grid in self.grids)
 
-    def pool(self, tokens: torch.Tensor) -> torch.Tensor:
-        return self._pool_images(tokens, self.grids, self.factors)
+    def pool(self, tokens: torch.Tensor, text: torch.Tensor | None = None) -> torch.Tensor:
+        return self._pool_images(tokens, self.grids, self.factors, text)
 
     @staticmethod
     def _pool_images(
-        tokens: torch.Tensor, grids: tuple[ImageGrid, ...], factors: tuple[int, ...]
+        tokens: torch.Tensor, grids: tuple[ImageGrid, ...], factors: tuple[int, ...], text: torch.Tensor | None = None
     ) -> torch.Tensor:
         images = tokens.split([grid.size for grid in grids], dim=1)
-        return torch.cat(
-            [grid.pool(image, factor) if factor > 1 else image for grid, image, factor in zip(grids, images, factors)],
-            dim=1,
-        )
+        parts = [] if text is None else [text]
+        for grid, image, factor in zip(grids, images, factors):
+            parts.append(grid.pool(image, factor) if factor > 1 else image)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
     def plan(
         self, text_ids: torch.Tensor, pos_embed: Any, *, bias_dtype: torch.dtype | None = None
@@ -295,10 +298,22 @@ class PooledKVProcessor:
                 attention_mask=attention_mask, image_rotary_emb=image_rotary_emb,
             )
 
-        from diffusers.models.embeddings import apply_rotary_emb
-
         layout = self.state.layout
         assert layout is not None
+        text_length = plan.text_length
+        output = self._attention(attn, hidden_states, encoder_hidden_states, layout, plan, image_rotary_emb)
+        output = output.flatten(2)
+        if encoder_hidden_states is None:
+            return output
+        text_output, image_output = output.split([text_length, layout.image_tokens], dim=1)
+        return attn.to_out[1](attn.to_out[0](image_output.contiguous())), attn.to_add_out(text_output.contiguous())
+
+    def _attention(
+        self, attn: Any, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor | None,
+        layout: PoolingLayout, plan: AttentionPlan, image_rotary_emb: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        from diffusers.models.embeddings import apply_rotary_emb
+
         text_length = plan.text_length
         query = attn.norm_q(attn.to_q(hidden_states).unflatten(-1, (attn.heads, -1)))
         key = attn.norm_k(attn.to_k(hidden_states).unflatten(-1, (attn.heads, -1))).flatten(2)
@@ -346,8 +361,48 @@ class PooledKVProcessor:
                 query, coarse_key, coarse_value, attn_mask=plan.key_log_counts
             ).transpose(1, 2)
 
-        output = output.flatten(2).to(query.dtype)
+        return output.to(query.dtype)
+
+
+class UniformKVProcessor(PooledKVProcessor):
+    """Scheme one uses a shorter V projection and never constructs a full joint K/V bank."""
+
+    @staticmethod
+    def _complex_frequencies(rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        # FLUX repeats each angle for the two adjacent channels it rotates.
+        cos, sin = rotary
+        return torch.complex(cos[..., ::2].float(), sin[..., ::2].float())
+
+    def _attention(
+        self, attn: Any, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor | None,
+        layout: PoolingLayout, plan: AttentionPlan, image_rotary_emb: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        def heads(tokens: torch.Tensor) -> torch.Tensor:
+            return tokens.unflatten(-1, (attn.heads, -1))
+
+        query = attn.norm_q(heads(attn.to_q(hidden_states)))
+        # K normalization is per original token and must precede spatial averaging.
+        key = attn.norm_k(heads(attn.to_k(hidden_states))).flatten(2)
+        # V is affine, so mean(Wx + b) = W mean(x) + b, including at partial cells.
         if encoder_hidden_states is None:
-            return output
-        text_output, image_output = output.split([text_length, layout.image_tokens], dim=1)
-        return attn.to_out[1](attn.to_out[0](image_output.contiguous())), attn.to_add_out(text_output.contiguous())
+            text_length = plan.text_length
+            key = layout.pool(key[:, text_length:], key[:, :text_length])
+            value = attn.to_v(layout.pool(hidden_states[:, text_length:], hidden_states[:, :text_length]))
+        else:
+            text_query = attn.norm_added_q(heads(attn.add_q_proj(encoder_hidden_states)))
+            query = torch.cat((text_query, query), dim=1)
+            text_key = attn.norm_added_k(heads(attn.add_k_proj(encoder_hidden_states)))
+            key = layout.pool(key, text_key.flatten(2))
+            image_value = attn.to_v(layout.pool(hidden_states))
+            value = torch.cat((attn.add_v_proj(encoder_hidden_states), image_value), dim=1)
+
+        if plan.uniform_rotary is None:
+            plan.uniform_rotary = (
+                self._complex_frequencies(image_rotary_emb), self._complex_frequencies(plan.pooled_rotary)
+            )
+        query_freqs, key_freqs = plan.uniform_rotary
+        query = rotate(query, query_freqs)
+        key = rotate(heads(key), key_freqs)
+        return F.scaled_dot_product_attention(
+            query, key, heads(value).transpose(1, 2), attn_mask=plan.key_log_counts
+        ).transpose(1, 2)

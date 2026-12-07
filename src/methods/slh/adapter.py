@@ -9,7 +9,9 @@ from typing import Any, Literal
 import torch
 
 from src.methods.base import BaseAdapter, DenoiseContext
-from src.methods.slh.attention import AttentionPlan, ImageGrid, PooledKVProcessor, PoolingLayout, PoolingState
+from src.methods.slh.attention import (
+    AttentionPlan, ImageGrid, PooledKVProcessor, PoolingLayout, PoolingState, UniformKVProcessor,
+)
 from src.methods.slh.core import SeaFilter, relative_l1
 
 
@@ -70,8 +72,9 @@ class Adapter(BaseAdapter):
         originals = dict(pipe.transformer.attn_processors)
         if any(type(p).__name__ not in {"FluxAttnProcessor", "FluxAttnProcessor2_0"} for p in originals.values()):
             raise ValueError("K/V pooling requires the standard FLUX attention processors.")
+        processor = UniformKVProcessor if self.pooling_mode == "uniform" else PooledKVProcessor
         pipe.transformer.set_attn_processor(
-            {name: PooledKVProcessor(original, self._pool) for name, original in originals.items()}
+            {name: processor(original, self._pool) for name, original in originals.items()}
         )
         self._original_processors = originals
 
