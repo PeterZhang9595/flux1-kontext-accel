@@ -1,27 +1,41 @@
 _base_: "../baseline.yaml"
-experiment_name: "slh_seacache_two_stage_kv"
+experiment_name: "slh_seapost"
 
 method:
   name: "slh"
   params:
-    # Tune on separate Kontext samples to reach an average refresh ratio near 30%.
-    threshold: 0.3
+    # Variant selector for the 5-line benchmark:
+    #   seapost_base : Line 2 — SeaCache online anchors + original PoSTCache step-index linear smoothing
+    #   plan_a       : Line 3 — Scheme A (Edit-Salience PVR skeleton + threshold-free adaptive anchors)
+    #   plan_b       : Line 4 — Scheme B (SeaCache + PoSTCache + spectral-gated smoothing G_tilde_{k|b})
+    #   plan_c       : Line 5 — Scheme C (SeaCache + PoSTCache + sigma-progress 3-anchor high-order smoothing + free residual recalibration)
+    #   plan_abc     : Optional combined Schemes A + B + C
+    #   seacache     : Pure forward online SeaCache (no smoothing)
+    variant: "seapost_base"
+
+    # Shared online SeaCache probe settings (used by seapost_base / plan_b / plan_c / seacache)
+    threshold: 0.45
     power_exp: 2.0
-    # Both modes use uniform 2x2 pooling on early refreshes.
-    # windowed later retains original K/V in the local 8x8 window and its
-    # neighbors. Each target window also restores the two highest-scoring
-    # distant reference windows. Other distant K/V use 2x2 pooling.
-    # uniform later uses full attention.
-    pooling_mode: windowed
-    # Uniform mode keeps reference K/V at full resolution by default.
-    pool_reference: false
-    # In windowed mode, the next refresh after this window uses sparse attention.
-    # The final step always uses full attention.
-    # 0 runs SeaCache without K/V pooling.
-    pool_early_steps: 10
-    # Maximum windows per parallel SDPA batch on the 48GB host (image batch 1).
-    window_batch_size: 16
-    # Optional additional refresh step for windowed mode. null uses the mode default.
-    force_refresh_step: null
-    # A per_sample_perf.jsonl from the same dataset/split, or null for online SeaCache.
+
+    # Scheme A (Edit-Salience PVR + adaptive scheduling)
+    budget_steps: 16
+    dense_prefix: null
+    plan_a_mode: "sliding"          # sliding (A2-1, zero threshold) | flex (A2-2, auto-calibrated) | static_pvr
+    profile_path: "src/methods/slh/profiles/kontext_pvr.json"
+    use_edit_kernel: true
+    edit_bg_floor: 0.15
+    temporal_power: 0.5
+    slide_radius: 2
+    surge_ratio: 1.25
+    flex_steps: 3
+
+    # Scheme B (Spectral-evolution-gated postdictive smoothing)
+    spectral_lambda: 1.0
+
+    # Scheme C (Sigma-progress 3-anchor high-order smoothing + free residual recalibration)
+    curvature_damping: 0.5
+    clamp_ratio: 0.5
+    recalibrate_anchor: true
+
+    # Optional per_sample_perf.jsonl from the same dataset/split to lock identical refresh steps
     replay_log: null

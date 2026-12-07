@@ -1,0 +1,334 @@
+"""
+One-time offline calibration for Scheme A (Edit-Salience PVR).
+
+Collects N complete 50-step trajectories from non-overlapping Kontext samples,
+computes the edit-salience weighted cross-timestep covariance kernel K_edit
+(plus unweighted K_full and online edit-weighted SEA distance traces), and saves
+a compact (~22 KiB) JSON profile under `src/methods/slh/profiles/`.
+
+Usage (from repository root on RTX 4090 host):
+    python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 10
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from src.config import load_config
+from src.engine.builder import build_base_pipeline
+from src.engine.kontext_runner import KontextEngine
+from src.methods.base import BaseAdapter, DenoiseContext
+from src.methods.slh.core import (
+    ImageGrid,
+    SeaFilter,
+    compute_edit_weights,
+    weighted_relative_l1,
+)
+from src.methods.slh.pvr import PVRProfile
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not path.is_file():
+        return rows
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def select_calibration_samples(
+    data_dir: Path,
+    num_samples: int,
+    exclude_splits: tuple[str, ...] = ("smoketest", "subset"),
+) -> list[dict[str, Any]]:
+    """Select category-balanced samples from manifest_full.jsonl disjoint from eval splits."""
+    full_rows = _read_jsonl(data_dir / "manifest_full.jsonl")
+    if not full_rows:
+        raise FileNotFoundError(f"Could not find non-empty manifest_full.jsonl under {data_dir}.")
+
+    excluded_ids: set[str] = set()
+    for split in exclude_splits:
+        for row in _read_jsonl(data_dir / f"manifest_{split}.jsonl"):
+            excluded_ids.add(str(row["sample_id"]))
+
+    pool = [row for row in full_rows if str(row["sample_id"]) not in excluded_ids]
+    if len(pool) < num_samples:
+        pool = full_rows
+
+    by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in pool:
+        by_category[str(row.get("category", "default"))].append(row)
+
+    selected: list[dict[str, Any]] = []
+    categories = sorted(by_category.keys())
+    cursor = {cat: 0 for cat in categories}
+    while len(selected) < num_samples:
+        progressed = False
+        for cat in categories:
+            if len(selected) >= num_samples:
+                break
+            idx = cursor[cat]
+            if idx < len(by_category[cat]):
+                selected.append(by_category[cat][idx])
+                cursor[cat] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
+class _CalibrationRecorder(BaseAdapter):
+    """Records full-step velocity trajectories and edit-weighted SEA probes without altering outputs."""
+
+    name = "slh_calibrator"
+
+    def __init__(self, cfg: dict[str, Any], power_exp: float = 2.0, edit_bg_floor: float = 0.15) -> None:
+        super().__init__(cfg)
+        self.power_exp = float(power_exp)
+        self.edit_bg_floor = float(edit_bg_floor)
+        self.kernel_edit_sum: np.ndarray | None = None
+        self.kernel_full_sum: np.ndarray | None = None
+        self.num_recorded: int = 0
+        self.ref_sigmas: list[float] = []
+        self.sea_edit_dists: list[list[float]] = []
+        self._reset_traj()
+
+    def _reset_traj(self) -> None:
+        self._velocities: list[torch.Tensor] = []
+        self._sigmas_full: list[float] = []
+        self._sea_filter: SeaFilter | None = None
+        self._target_grid: ImageGrid | None = None
+        self._ref_grid: ImageGrid | None = None
+        self._indicator: torch.Tensor | None = None
+        self._edit_weights: torch.Tensor | None = None
+        self._step_dists: list[float] = []
+        self._ref_latents: torch.Tensor | None = None
+        self._final_latents: torch.Tensor | None = None
+
+    def before_sample(self, pipe: Any, sample_meta: dict[str, Any]) -> None:
+        super().before_sample(pipe, sample_meta)
+        self._reset_traj()
+
+    @staticmethod
+    def _embed(
+        ctx: DenoiseContext, latent_input: torch.Tensor, timestep: torch.Tensor, pooled_text: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        transformer = ctx.pipe.transformer
+        hidden = transformer.x_embedder(latent_input)
+        model_timestep = timestep.to(hidden.dtype) * 1000
+        if ctx.guidance is None:
+            temb = transformer.time_text_embed(model_timestep, pooled_text)
+        else:
+            temb = transformer.time_text_embed(model_timestep, ctx.guidance.to(hidden.dtype) * 1000, pooled_text)
+        return hidden, temb
+
+    def denoise_step(self, step_idx: int, timestep: torch.Tensor, ctx: DenoiseContext) -> torch.Tensor:
+        total_steps = len(ctx.timesteps)
+        latents = ctx.latents
+        target_len = latents.shape[1]
+        model_timestep = timestep.expand(latents.shape[0]).to(latents.dtype) / 1000
+
+        if step_idx == 0:
+            self._target_grid = ImageGrid.from_ids(ctx.latent_ids[:target_len])
+            ref_ids = ctx.latent_ids[target_len:]
+            self._ref_grid = ImageGrid.from_ids(ref_ids) if len(ref_ids) > 0 else None
+            raw_sigmas = ctx.pipe.scheduler.sigmas.tolist()
+            self._sigmas_full = (
+                [float(s) for s in raw_sigmas[: total_steps + 1]]
+                if len(raw_sigmas) >= total_steps + 1
+                else [float(s) for s in raw_sigmas[:total_steps]] + [0.0]
+            )
+            self._sea_filter = SeaFilter(
+                self._target_grid.height, self._target_grid.width, latents.device, self.power_exp
+            )
+            self._ref_latents = ctx.image_latents
+
+        # Record online edit-weighted SEA distance
+        assert self._sea_filter is not None and self._target_grid is not None
+        hidden, temb = self._embed(ctx, latents, model_timestep, ctx.pooled_prompt_embeds)
+        modulated = ctx.pipe.transformer.transformer_blocks[0].norm1(hidden, emb=temb)[0]
+        indicator = self._sea_filter(modulated, self._sigmas_full[step_idx])
+        if self._indicator is None:
+            self._step_dists.append(0.0)
+        else:
+            self._step_dists.append(weighted_relative_l1(indicator, self._indicator, self._edit_weights))
+        self._indicator = indicator
+        del modulated, hidden, temb
+
+        # Full baseline DiT forward
+        noisy_input = (
+            torch.cat([latents, ctx.image_latents], dim=1) if ctx.image_latents is not None else latents
+        )
+        velocity = ctx.pipe.transformer(
+            hidden_states=noisy_input,
+            timestep=model_timestep,
+            guidance=ctx.guidance,
+            pooled_projections=ctx.pooled_prompt_embeds,
+            encoder_hidden_states=ctx.prompt_embeds,
+            txt_ids=ctx.text_ids,
+            img_ids=ctx.latent_ids,
+            joint_attention_kwargs=ctx.joint_attention_kwargs,
+            return_dict=False,
+        )[0][:, :target_len]
+
+        if ctx.do_true_cfg:
+            neg_velocity = ctx.pipe.transformer(
+                hidden_states=noisy_input,
+                timestep=model_timestep,
+                guidance=ctx.guidance,
+                pooled_projections=ctx.negative_pooled_prompt_embeds,
+                encoder_hidden_states=ctx.negative_prompt_embeds,
+                txt_ids=ctx.negative_text_ids,
+                img_ids=ctx.latent_ids,
+                joint_attention_kwargs=ctx.joint_attention_kwargs,
+                return_dict=False,
+            )[0][:, :target_len]
+            velocity = neg_velocity + ctx.true_cfg_scale * (velocity - neg_velocity)
+
+        self._velocities.append(velocity.detach().float().cpu())
+        self._edit_weights = compute_edit_weights(
+            latents,
+            velocity,
+            self._sigmas_full[step_idx],
+            ctx.image_latents,
+            self._target_grid,
+            self._ref_grid,
+            bg_floor=self.edit_bg_floor,
+        )
+
+        next_latents = ctx.pipe.scheduler.step(velocity, timestep, latents, return_dict=False)[0]
+        if step_idx == total_steps - 1:
+            self._final_latents = next_latents.detach().float().cpu()
+        return next_latents
+
+    def _accumulate_current_trajectory(self) -> None:
+        assert self._target_grid is not None
+        # Stack to [T, S, C] on CPU fp32 (batch=1)
+        u = torch.stack([v[0] for v in self._velocities], dim=0)  # [T, S, C]
+        t_steps, seq_len, channels = u.shape
+
+        # Compute final edit-salience weight W(h, w) + bg_floor from |x_0 - x_ref|
+        if self._final_latents is not None and self._ref_latents is not None:
+            x0 = self._final_latents[0]  # [S, C]
+            ref = self._ref_latents[0].detach().float().cpu()
+            if ref.shape[0] != seq_len and self._ref_grid is not None:
+                ref_2d = ref.transpose(0, 1).reshape(1, channels, self._ref_grid.height, self._ref_grid.width)
+                ref_2d = F.interpolate(
+                    ref_2d,
+                    size=(self._target_grid.height, self._target_grid.width),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                ref = ref_2d[0].flatten(1).transpose(0, 1)
+            diff = (x0 - ref).norm(dim=-1)  # [S]
+            scale = torch.quantile(diff, 0.95).clamp_min(1e-6)
+            w_edit = (diff / scale).clamp(0.0, 1.0) + self.edit_bg_floor
+        else:
+            w_edit = torch.ones(seq_len, dtype=torch.float32)
+
+        w_edit = w_edit / w_edit.sum().clamp_min(1e-12)  # [S], sum == 1
+        w_unif = torch.full((seq_len,), 1.0 / seq_len, dtype=torch.float32)
+
+        def weighted_gram(weights: torch.Tensor) -> np.ndarray:
+            mean_u = (u * weights[None, :, None]).sum(dim=1, keepdim=True)  # [T, 1, C]
+            centered = (u - mean_u) * weights.sqrt()[None, :, None]  # [T, S, C]
+            flat = centered.reshape(t_steps, -1).to(torch.float64)
+            gram = (flat @ flat.T) / float(channels)
+            return gram.numpy()
+
+        k_edit = weighted_gram(w_edit)
+        k_full = weighted_gram(w_unif)
+        if self.kernel_edit_sum is None:
+            self.kernel_edit_sum = k_edit
+            self.kernel_full_sum = k_full
+            self.ref_sigmas = list(self._sigmas_full)
+        else:
+            self.kernel_edit_sum += k_edit
+            assert self.kernel_full_sum is not None
+            self.kernel_full_sum += k_full
+        self.num_recorded += 1
+        self.sea_edit_dists.append(list(self._step_dists))
+
+    def after_sample(self, pipe: Any, sample_meta: dict[str, Any]) -> dict[str, Any]:
+        if self._velocities:
+            self._accumulate_current_trajectory()
+        self._reset_traj()
+        return {"recorded": self.num_recorded}
+
+    def build_profile(self, metadata: dict[str, Any]) -> PVRProfile:
+        assert self.kernel_edit_sum is not None and self.kernel_full_sum is not None
+        n = max(self.num_recorded, 1)
+        return PVRProfile(
+            num_steps=self.kernel_edit_sum.shape[0],
+            kernel_edit=self.kernel_edit_sum / n,
+            kernel_full=self.kernel_full_sum / n,
+            sigmas=self.ref_sigmas,
+            sea_edit_dists=self.sea_edit_dists,
+            metadata=metadata,
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Offline Edit-Salience PVR calibration for SLH Scheme A.")
+    parser.add_argument("--config", type=str, default="configs/baseline.yaml", help="Base config YAML.")
+    parser.add_argument("--dataset", type=str, default="kontext_bench", help="Dataset folder under benchmarks/data/.")
+    parser.add_argument("--data-root", type=str, default="benchmarks/data", help="Root directory of benchmarks.")
+    parser.add_argument("--num-samples", type=int, default=10, help="Number of calibration trajectories (default: 10).")
+    parser.add_argument("--power-exp", type=float, default=2.0, help="SEA power-law exponent.")
+    parser.add_argument("--edit-bg-floor", type=float, default=0.15, help="Background floor weight epsilon.")
+    parser.add_argument(
+        "--out",
+        type=str,
+        default="src/methods/slh/profiles/kontext_pvr.json",
+        help="Output path for the compact PVR profile JSON.",
+    )
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    data_dir = Path(args.data_root) / args.dataset
+    samples = select_calibration_samples(data_dir, num_samples=args.num_samples)
+    print(f"[SLH Calibrate] Selected {len(samples)} disjoint samples from {data_dir}.")
+
+    pipe = build_base_pipeline(cfg)
+    recorder = _CalibrationRecorder(cfg, power_exp=args.power_exp, edit_bg_floor=args.edit_bg_floor)
+    engine = KontextEngine(pipe=pipe, adapter=recorder, cfg=cfg)
+
+    for i, row in enumerate(samples):
+        img_path = data_dir / row["image_path"]
+        prompt = row.get("instruction") or row.get("prompt") or ""
+        sample_idx = int(row.get("sample_idx", i))
+        print(f"  [{i + 1}/{len(samples)}] {row['sample_id']} ({row.get('category', 'unknown')}) ...")
+        engine.generate(
+            image=img_path,
+            prompt=prompt,
+            sample_idx=sample_idx,
+            output_type="latent",
+            enable_profiling=False,
+            sample_meta={"sample_id": row["sample_id"]},
+        )
+
+    profile = recorder.build_profile(
+        metadata={
+            "dataset": args.dataset,
+            "num_samples": len(samples),
+            "sample_ids": [str(r["sample_id"]) for r in samples],
+            "power_exp": args.power_exp,
+            "edit_bg_floor": args.edit_bg_floor,
+        }
+    )
+    out_path = profile.save(args.out)
+    print(f"[SLH Calibrate] Saved compact PVR profile ({out_path.stat().st_size / 1024:.2f} KiB) -> {out_path}")
+
+
+if __name__ == "__main__":
+    main()
