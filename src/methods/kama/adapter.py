@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import inspect
+import logging
+import math
 from typing import Any
 
 import torch
@@ -10,13 +12,17 @@ from src.methods.base import BaseAdapter, DenoiseContext
 from src.methods.kama.core import (
     MethodState,
     build_window_attention_mask,
-    flow_risk,
+    extrapolation_risk,
+    history_validity,
     install_selective_ff,
     predict_flow,
     restore_selective_ff,
-    scheduler_sigma,
+    scheduler_sigma_schedule,
+    summarize_risk,
     tile_refresh_mask,
 )
+
+logger = logging.getLogger("kama")
 
 
 class Adapter(BaseAdapter):
@@ -26,7 +32,10 @@ class Adapter(BaseAdapter):
     The adapter keeps the engine's prompt, latent and decode stages unchanged.
     It replaces only the denoising loop. Three initial dense steps establish
     target-flow anchors. Later steps use non-uniform-time secant prediction,
-    with dense or regional refreshes selected from token risk scores.
+    with dense or regional refreshes selected from per-token extrapolation risk.
+
+    Every step now emits an explicit ``(mode, reason, diagnostics)`` triple so
+    the cause of each dense step (warmup / audit / risk / ...) is observable.
     """
 
     name = "kama"
@@ -39,7 +48,7 @@ class Adapter(BaseAdapter):
         self._window_mask_key: tuple[Any, ...] | None = None
         self._hap_enabled = False
         self._hap_disabled_backend: str | None = None
-        self._last_risk_value: float | None = None
+        self._sample_cfg_scale: float | None = None
 
     def _int_param(self, name: str, default: int) -> int:
         try:
@@ -60,8 +69,8 @@ class Adapter(BaseAdapter):
         return bool(value)
 
     def setup(self, pipe: Any, cfg: dict[str, Any]) -> None:
-        max_ff_blocks = self._int_param("mlp_cache_blocks", 4)
-        if self._bool_param("enable_region_mlp_cache", True):
+        max_ff_blocks = self._int_param("mlp_cache_blocks", 1)
+        if self._bool_param("enable_region_mlp_cache", False):
             self._orig_ff = install_selective_ff(
                 getattr(pipe, "transformer", None),
                 self.state,
@@ -79,7 +88,7 @@ class Adapter(BaseAdapter):
         self.state.reset()
         self._window_mask = None
         self._window_mask_key = None
-        self._last_risk_value = None
+        self._sample_cfg_scale = None
 
     def denoise_step(self, step_idx: int, timestep: Any, ctx: DenoiseContext) -> Any | None:
         # The complete loop is implemented below so it can observe dense flow
@@ -235,57 +244,189 @@ class Adapter(BaseAdapter):
                 return_dict=False,
             )[0]
 
-    def _dense_threshold(self) -> float:
-        return max(self._float_param("dense_risk_threshold", 0.35), 0.0)
-
-    def _region_threshold(self) -> float:
-        return max(self._float_param("region_risk_threshold", 0.10), 0.0)
-
     def _choose_mode(
         self,
         *,
         step_idx: int,
+        sigma: float,
         predicted_flow: torch.Tensor | None,
         risk: torch.Tensor | None,
-    ) -> str:
-        self._last_risk_value = None
+        ctx: DenoiseContext,
+    ) -> tuple[str, str, dict[str, Any], torch.Tensor | None]:
+        """Route the current step to ``dense``/``predict``/``region``.
+
+        Returns ``(mode, reason, diagnostics, rows)``. ``rows`` is only non-None
+        when ``region`` was selected. Diagnostics carry enough information to
+        attribute every dense step to its exact cause.
+        """
+
         warmup_steps = max(self._int_param("dense_warmup_steps", 3), 0)
-        max_predict_steps = max(self._int_param("max_predict_steps", 2), 1)
-        audit_interval = max(self._int_param("dense_audit_interval", 5), 0)
+        max_predict_steps = max(self._int_param("max_predict_steps", 3), 1)
+        audit_interval = max(self._int_param("dense_audit_interval", 8), 0)
 
-        if step_idx < warmup_steps or predicted_flow is None:
-            return "dense"
+        diag: dict[str, Any] = {
+            "history_len": len(self.state.dense_history),
+            "steps_since_dense": self.state.steps_since_dense,
+            "audit_due": False,
+            "branch_cfg_scale": float(ctx.true_cfg_scale) if ctx.do_true_cfg else 0.0,
+            "risk_mean": None,
+            "risk_p90": None,
+            "risk_max": None,
+            "risk_finite": None,
+            "selected_refresh_fraction": None,
+            "tile_fallback": None,
+            "mode": None,
+            "reason": None,
+        }
+
+        # 1. Safe startup: need `warmup_steps` dense anchors before any
+        #    extrapolation can be considered.
+        if step_idx < warmup_steps or len(self.state.dense_history) < 3:
+            return self._finalize_choice(diag, "dense", "WARMUP", None)
+
+        # 2. History legality: degenerate / non-monotonic sigma intervals and
+        #    over-long extrapolation spans are refused outright.
+        invalid = history_validity(
+            self.state.dense_history,
+            sigma,
+            max_extrapolation_span=self._float_param("max_extrapolation_span", 4.0),
+        )
+        if invalid is not None:
+            return self._finalize_choice(diag, "dense", invalid, None)
+
+        if predicted_flow is None:
+            return self._finalize_choice(diag, "dense", "INVALID_SIGMA_HISTORY", None)
+
+        # 3. Forced audit / maximum consecutive approximate steps.
         if self.state.steps_since_dense >= max_predict_steps:
-            return "dense"
-        if audit_interval and step_idx > warmup_steps and step_idx % audit_interval == 0:
-            return "dense"
-        if risk is None:
-            return "predict"
+            return self._finalize_choice(diag, "dense", "MAX_APPROX_STEPS", None)
 
-        mean_risk = float(risk.float().mean().detach().item())
-        self._last_risk_value = mean_risk
-        if mean_risk >= self._dense_threshold():
-            return "dense"
+        audit_due = bool(
+            audit_interval
+            and step_idx > warmup_steps
+            and step_idx % audit_interval == 0
+        )
+        diag["audit_due"] = audit_due
+        if audit_due:
+            return self._finalize_choice(diag, "dense", "AUDIT", None)
+
+        # 4. Risk validity. Non-finite risk is mapped to +inf upstream, so a
+        #    single finite-check on the summarized stats is sufficient.
+        if risk is None:
+            return self._finalize_choice(diag, "dense", "NONFINITE_RISK", None)
+
+        stats = summarize_risk(risk)
+        diag["risk_mean"] = stats["mean"]
+        diag["risk_p90"] = stats["p90"]
+        diag["risk_max"] = stats["max"]
+        diag["risk_finite"] = (
+            math.isfinite(stats["mean"])
+            and math.isfinite(stats["p90"])
+            and math.isfinite(stats["max"])
+        )
+        if not diag["risk_finite"]:
+            return self._finalize_choice(diag, "dense", "NONFINITE_RISK", None)
+
+        # 5. Whole-image extrapolation is safe when both the mean and the 90th
+        #    percentile are under their thresholds (plus a hard max cap).
+        predict_mean_thr = self._float_param("risk_mean_predict_threshold", 0.10)
+        predict_p90_thr = self._float_param("risk_p90_predict_threshold", 0.30)
+        dense_max_thr = self._float_param("risk_dense_threshold", 1.0)
         if (
-            self._bool_param("enable_region_refresh", True)
-            and self._orig_ff
-            and mean_risk >= self._region_threshold()
+            stats["mean"] <= predict_mean_thr
+            and stats["p90"] <= predict_p90_thr
+            and stats["max"] <= dense_max_thr
         ):
-            return "region"
-        return "predict"
+            return self._finalize_choice(diag, "predict", "PREDICT_SAFE", None)
+
+        # 6. Regional fallback: pick the highest-risk tiles and refresh them
+        #    only when the actual refreshed-token fraction stays bounded.
+        if self._bool_param("enable_region_refresh", False):
+            tile_rows = max(self._int_param("tile_rows", 4), 1)
+            tile_cols = max(self._int_param("tile_cols", 4), 1)
+            refresh_fraction = min(
+                max(self._float_param("region_refresh_fraction", 0.25), 0.01),
+                1.0,
+            )
+            region_max_fraction = min(
+                max(self._float_param("region_max_refresh_fraction", 0.5), 0.01),
+                1.0,
+            )
+            rows, actual_fraction, fallback = tile_refresh_mask(
+                risk,
+                tile_grid=(tile_rows, tile_cols),
+                refresh_fraction=refresh_fraction,
+                token_ids=ctx.latent_ids[: ctx.latents.shape[1]],
+            )
+            diag["selected_refresh_fraction"] = actual_fraction
+            diag["tile_fallback"] = fallback
+            if actual_fraction <= region_max_fraction:
+                return self._finalize_choice(diag, "region", "REGION_SELECTED", rows)
+            return self._finalize_choice(diag, "dense", "REGION_COST_TOO_HIGH", None)
+
+        return self._finalize_choice(diag, "dense", "RISK_TOO_HIGH", None)
+
+    def _finalize_choice(
+        self,
+        diag: dict[str, Any],
+        mode: str,
+        reason: str,
+        rows: torch.Tensor | None,
+    ) -> tuple[str, str, dict[str, Any], torch.Tensor | None]:
+        diag["mode"] = mode
+        diag["reason"] = reason
+        return mode, reason, diag, rows
+
+    def _log_step(self, step_idx: int, mode: str, reason: str, diag: dict[str, Any]) -> None:
+        if not self._bool_param("verbose_log", False):
+            return
+        risk_mean = diag.get("risk_mean")
+        risk_p90 = diag.get("risk_p90")
+        risk_max = diag.get("risk_max")
+        refresh_fraction = diag.get("selected_refresh_fraction")
+        logger.info(
+            "step=%02d mode=%s reason=%s history=%d age=%d cfg=%.3g "
+            "risk_mean=%s risk_p90=%s risk_max=%s refresh_fraction=%s",
+            step_idx,
+            mode,
+            reason,
+            diag.get("history_len", 0),
+            diag.get("steps_since_dense", 0),
+            diag.get("branch_cfg_scale", 0.0),
+            f"{risk_mean:.5f}" if risk_mean is not None else "n/a",
+            f"{risk_p90:.5f}" if risk_p90 is not None else "n/a",
+            f"{risk_max:.5f}" if risk_max is not None else "n/a",
+            f"{refresh_fraction:.4f}" if refresh_fraction is not None else "n/a",
+        )
+
+    def _record_planner_score(self, ctx: DenoiseContext, diag: dict[str, Any]) -> None:
+        profiler = ctx.profiler
+        stage = (
+            profiler.stage("method_kama_planner_ms", category="denoise_breakdown")
+            if profiler is not None
+            else nullcontext()
+        )
+        with stage:
+            mean_risk = diag.get("risk_mean")
+            if mean_risk is None:
+                self.state.record_planner_score(0.0)
+            else:
+                self.state.record_planner_score(float(mean_risk))
 
     def denoise_loop(self, ctx: DenoiseContext) -> Any | None:
         scheduler = ctx.pipe.scheduler
         if hasattr(scheduler, "set_begin_index"):
             scheduler.set_begin_index(0)
 
-        max_predict_steps = max(self._int_param("max_predict_steps", 2), 1)
-        tile_rows = max(self._int_param("tile_rows", 4), 1)
-        tile_cols = max(self._int_param("tile_cols", 4), 1)
-        refresh_fraction = min(
-            max(self._float_param("region_refresh_fraction", 0.25), 0.01),
-            1.0,
-        )
+        num_steps = len(ctx.timesteps)
+        sigma_schedule = scheduler_sigma_schedule(scheduler, num_steps)
+        if not sigma_schedule:
+            sigma_schedule = [
+                float(timestep.detach().float().cpu()) / 1000.0
+                for timestep in ctx.timesteps
+            ]
+
+        max_predict_steps = max(self._int_param("max_predict_steps", 3), 1)
 
         for step_idx, timestep in enumerate(ctx.timesteps):
             if getattr(ctx.pipe, "interrupt", False):
@@ -295,23 +436,52 @@ class Adapter(BaseAdapter):
             profiler = ctx.profiler
             step_stage = profiler.step(step_idx) if profiler is not None else nullcontext()
             with step_stage:
-                sigma = scheduler_sigma(scheduler, step_idx, timestep)
+                sigma = sigma_schedule[min(step_idx, len(sigma_schedule) - 1)]
+
+                # true-CFG scale must stay constant within one sample; if it
+                # changes, the stored composed flow no longer corresponds to a
+                # fixed linear combination, so rebuild history from scratch.
+                if ctx.do_true_cfg:
+                    cfg_scale = float(ctx.true_cfg_scale)
+                    if self._sample_cfg_scale is None:
+                        self._sample_cfg_scale = cfg_scale
+                    elif cfg_scale != self._sample_cfg_scale:
+                        self.state.dense_history.clear()
+                        self.state.steps_since_dense = 0
+                        self.state.ff_cache.clear()
+                        self._sample_cfg_scale = cfg_scale
+
                 predicted = predict_flow(
                     self.state.dense_history,
                     sigma,
                     self.state.steps_since_dense,
                     max_predict_steps,
+                    max_extrapolation_span=self._float_param("max_extrapolation_span", 4.0),
                 )
                 risk = (
-                    flow_risk(self.state.dense_history, predicted, self.state.last_used_flow)
+                    extrapolation_risk(self.state.dense_history, sigma)
                     if predicted is not None
                     else None
                 )
-                mode = self._choose_mode(
+
+                mode, reason, diag, rows = self._choose_mode(
                     step_idx=step_idx,
+                    sigma=sigma,
                     predicted_flow=predicted,
                     risk=risk,
+                    ctx=ctx,
                 )
+
+                self.state.record_mode_reason(reason)
+                if diag.get("risk_mean") is not None:
+                    self.state.record_risk_stats(
+                        diag["risk_mean"],
+                        diag["risk_p90"],
+                        diag["risk_max"],
+                    )
+                if reason == "REGION_SELECTED":
+                    self.state.record_region_fraction(diag["selected_refresh_fraction"])
+                self._log_step(step_idx, mode, reason, diag)
 
                 if mode == "dense":
                     flow = self._flow_for_mode(
@@ -323,45 +493,27 @@ class Adapter(BaseAdapter):
                     next_latents = self._scheduler_step(ctx, flow, timestep)
                     self.state.record_flow(flow, sigma, step_idx, dense=True)
                 elif mode == "predict":
-                    with (
-                        profiler.stage("method_kama_planner_ms", category="denoise_breakdown")
-                        if profiler is not None
-                        else nullcontext()
-                    ):
-                        self.state.record_planner_score(
-                            self._last_risk_value if self._last_risk_value is not None else risk
-                        )
+                    self._record_planner_score(ctx, diag)
                     flow = predicted
                     next_latents = self._scheduler_step(ctx, flow, timestep)
                     self.state.record_flow(flow, sigma, step_idx, dense=False)
                     self.state.predicted_steps += 1
                     self.state.skipped_steps += 1
                 else:
-                    with (
-                        profiler.stage("method_kama_planner_ms", category="denoise_breakdown")
-                        if profiler is not None
-                        else nullcontext()
-                    ):
-                        self.state.record_planner_score(
-                            self._last_risk_value if self._last_risk_value is not None else risk
-                        )
-                        rows = tile_refresh_mask(
-                            risk,
-                            tile_grid=(tile_rows, tile_cols),
-                            refresh_fraction=refresh_fraction,
-                            token_ids=ctx.latent_ids[: ctx.latents.shape[1]],
-                        )
+                    self._record_planner_score(ctx, diag)
                     refreshed_flow = self._flow_for_mode(
                         ctx,
                         timestep,
                         mode="region",
                         rows=rows,
                     )
-                    with (
-                        profiler.stage("method_kama_region_ms", category="denoise_breakdown")
-                        if profiler is not None
+                    profiler_region = ctx.profiler
+                    region_stage = (
+                        profiler_region.stage("method_kama_region_ms", category="denoise_breakdown")
+                        if profiler_region is not None
                         else nullcontext()
-                    ):
+                    )
+                    with region_stage:
                         keep_predicted = (~rows).view(1, -1, 1)
                         flow = torch.where(keep_predicted, predicted, refreshed_flow)
                     next_latents = self._scheduler_step(ctx, flow, timestep)
@@ -374,7 +526,7 @@ class Adapter(BaseAdapter):
                 ctx.latents = next_latents
 
         ctx.pipe._current_timestep = None
-        self.state.finalize_metrics(len(ctx.timesteps))
+        self.state.finalize_metrics(num_steps)
         return ctx.latents
 
     def after_sample(self, pipe: Any, sample_meta: dict[str, Any]) -> dict[str, Any]:

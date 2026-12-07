@@ -6,26 +6,37 @@ experiment_name: "kama_accel"
 method:
   name: "kama"                       # 自动加载 src/methods/kama/adapter.py 中的 Adapter
   params:
-    # 三个稠密锚点建立后，最多连续外推的步数
+    # 阶段 A：先只验证 dense/predict 两种模式（区域 MLP 与 HAP 关闭）
+    # 三个稠密锚点后，最多连续外推的步数
     dense_warmup_steps: 3
-    max_predict_steps: 2
-    dense_audit_interval: 5
+    max_predict_steps: 3
+    dense_audit_interval: 8
 
-    # 风险路由阈值
-    dense_risk_threshold: 0.35
-    region_risk_threshold: 0.10
-    enable_region_refresh: true
+    # 外推跨度上限：|d|/|h_latest| 超过该值时退回 dense
+    max_extrapolation_span: 4.0
+
+    # 外推不确定性风险阈值（占位默认值，需用 shadow evaluation 标定）
+    risk_mean_predict_threshold: 0.10
+    risk_p90_predict_threshold: 0.30
+    risk_dense_threshold: 1.0
+
+    # 区域刷新（阶段 A 关闭；阶段 C/D 再打开）
+    enable_region_refresh: false
     region_refresh_fraction: 0.25
+    region_max_refresh_fraction: 0.5
     tile_rows: 4
     tile_cols: 4
 
-    # 双流 Block 的局部 MLP 缓存
-    enable_region_mlp_cache: true
-    mlp_cache_blocks: 4
+    # 双流 Block 的局部 MLP 缓存（阶段 A 关闭；阶段 D 从 1 个 block 起）
+    enable_region_mlp_cache: false
+    mlp_cache_blocks: 1
 
     # native SDPA 下的局部注意力 mask，默认关闭
     # 该 mask 用于质量消融，不能替代真正的稀疏 CUDA/Flex 内核
     hap_window: 0
+
+    # 逐步结构化日志（每步输出 mode/reason/risk 统计）
+    verbose_log: false
 
 # 如你的方法需要修改 pipeline / scheduler / attention / cache 等公共配置，直接在下方按需覆盖即可：
 # pipeline:
