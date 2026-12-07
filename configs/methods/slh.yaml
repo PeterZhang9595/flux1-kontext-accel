@@ -4,30 +4,32 @@ experiment_name: "slh_seapost"
 method:
   name: "slh"
   params:
-    # Variant selector for the 5-line benchmark:
-    #   seapost_base : Line 2 — SeaCache online anchors + original PoSTCache step-index linear smoothing
-    #   plan_a       : Line 3 — Scheme A (Edit-Salience PVR skeleton + threshold-free adaptive anchors)
-    #   plan_b       : Line 4 — Scheme B (SeaCache + PoSTCache + spectral-gated smoothing G_tilde_{k|b})
-    #   plan_c       : Line 5 — Scheme C (SeaCache + PoSTCache + sigma-progress 3-anchor high-order smoothing + free residual recalibration)
+    # Variant selector for the 5-line benchmark (all PoSTCache lines strictly lock `budget_steps` via PVR):
+    #   seapost_base : Line 2 — standard full-image PVR + SeaCache residual reuse + step-index linear smoothing
+    #   plan_a       : Line 3 — Scheme A (Edit-Salience PVR K_edit + online edit-salience sliding/flex anchors)
+    #   plan_b       : Line 4 — Scheme B (same PVR anchors as Line 2 + spectral-gated smoothing G_tilde_{k|b})
+    #   plan_c       : Line 5 — Scheme C (same PVR anchors as Line 2 + sigma-progress 3-anchor high-order smoothing + free residual recalibration)
     #   plan_abc     : Optional combined Schemes A + B + C
-    #   seacache     : Pure forward online SeaCache (no smoothing)
+    #   seacache     : Pure forward online threshold SeaCache (no smoothing)
     variant: "seapost_base"
 
-    # Shared online SeaCache probe settings (used by seapost_base / plan_b / plan_c / seacache)
-    threshold: 0.45
-    power_exp: 2.0
-
-    # Scheme A (Edit-Salience PVR + adaptive scheduling)
+    # Exact step budget enforced via PVR across seapost_base / plan_a / plan_b / plan_c / plan_abc
     budget_steps: 16
     dense_prefix: null
-    plan_a_mode: "sliding"          # sliding (A2-1, zero threshold) | flex (A2-2, auto-calibrated) | static_pvr
     profile_path: "src/methods/slh/profiles/kontext_pvr.json"
+    temporal_power: 0.5
+    power_exp: 2.0
+
+    # Scheme A online adaptive anchor settings (Edit-Salience PVR + sliding/flex)
+    plan_a_mode: "sliding"          # sliding (A2-1, zero threshold) | flex (A2-2, auto-calibrated) | static_pvr
     use_edit_kernel: true
     edit_bg_floor: 0.15
-    temporal_power: 0.5
     slide_radius: 2
     surge_ratio: 1.25
     flex_steps: 3
+
+    # Fixed threshold (only used when variant="seacache" or flex without calibration profile)
+    threshold: 0.45
 
     # Scheme B (Spectral-evolution-gated postdictive smoothing)
     spectral_lambda: 1.0

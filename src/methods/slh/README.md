@@ -4,47 +4,47 @@
 
 ## 五条对比线速览
 
-统一通过 `method.params.variant` 切换（命令行直接用 `--set method.params.variant=<名称>`）：
+统一通过 `method.params.variant` 切换，**四条新线均严格使用 PoSTCache 的 PVR 机制锁死 `budget_steps`（默认 16 步，零阈值调参）**：
 
-| 对比线 | `variant` | 核心机制 | 是否需离线校准 |
-| :--- | :--- | :--- | :---: |
-| **1. Baseline** | *(复用团队基准)* | 50 步全量推理 | 否 |
-| **2. SeaCache + PoSTCache** | `seapost_base` | SeaCache 在线频域选锚 + 原版 PoSTCache 步号线性事后平滑重积分 | 否 |
-| **3. 方案 A** | `plan_a` | 编辑重心加权 PVR 骨架（$K^{\text{edit}}$）+ 免调参编辑重心在线滑动/弹性落点 | 是（10 条一次完成） |
-| **4. 方案 B** | `plan_b` | `SeaCache + PoSTCache` + 直流归一化跨步频谱传递比 $\tilde{G}_{k \mid b}(f)$ 门控回传 | 否 |
-| **5. 方案 C** | `plan_c` | `SeaCache + PoSTCache` + $\sigma$-进度三锚点高阶事后插值 + 零 DiT 成本残差重校准 | 否 |
+| 对比线 | `variant` | 锚点调度（严格同预算） | 事后平滑与校准 |
+| :--- | :--- | :--- | :--- |
+| **1. Baseline** | *(复用团队基准)* | 50 步全量 | 无 |
+| **2. SeaCache + PoSTCache** | `seapost_base` | 原版全图静态 PVR（`K_full`） | SeaCache 残差提案 + 原版步号线性事后平滑 |
+| **3. 方案 A** | `plan_a` | **编辑重心 PVR（`K_edit`）+ 编辑重心 SEA 在线滑动落点** | SeaCache 残差提案 + 原版步号线性事后平滑 |
+| **4. 方案 B** | `plan_b` | 与 Line 2 **完全相同**的原版全图 PVR | **SEA 频谱演化门控事后平滑 $\tilde{G}_{k \mid b}(f)$** |
+| **5. 方案 C** | `plan_c` | 与 Line 2 **完全相同**的原版全图 PVR | **$\sigma$-进度三锚点高阶插值 + 零 DiT 成本残差重校准** |
 
-*(另支持 `plan_abc` 联合模式与 `seacache` 纯前向模式。)*
+*(另支持 `plan_abc` 联合模式与 `seacache` 原版在线阈值模式。)*
 
 ---
 
-## 一、 方案 A 一次性离线校准（约 5 分钟，仅需跑一次）
+## 一、 一次性离线校准（约 5 分钟，四条新线共用同一份标定文件）
 
-在 RTX 4090 主机根目录运行（自动从 `manifest_full.jsonl` 中抽取 10 条与 `smoketest` / `subset` **完全不重叠**的跨类别样本，输出 ~22 KiB 标定文件）：
+在 RTX 4090 主机根目录运行（自动从 `manifest_full.jsonl` 中抽取 10 条与 `smoketest` / `subset` **完全不重叠**的跨类别样本，同时生成 `K_full` 与 `K_edit`）：
 
 ```bash
 python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 10 --out src/methods/slh/profiles/kontext_pvr.json
 ```
 
-*(若尚未生成该 JSON，`plan_a` 会自动回退到解析 $\sigma$-空间核并打印提示，不会报错崩溃。)*
+*(若尚未生成该 JSON，会自动回退到解析 $\sigma$-空间核并打印提示，不会报错崩溃。)*
 
 ---
 
 ## 二、 五条线快速运行命令（`smoketest` / `subset` 同参数）
 
-### 1. 跑 `smoketest`（每组 10 条，快速验证与调对齐）
+### 1. 跑 `smoketest`（每组 10 条，四条新线均严格 16 步，零阈值试参）
 ```bash
-# Line 2: SeaCache + PoSTCache 基础拼接基线
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag seapost_base --set method.params.variant=seapost_base
+# Line 2: SeaCache + PoSTCache 基础拼接基线（原版全图 PVR，严格 16 步）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag seapost_base --set method.params.variant=seapost_base --set method.params.budget_steps=16
 
-# Line 3: 方案 A（精确锁死 16 步预算，免调阈值）
+# Line 3: 方案 A（编辑重心 PVR + 编辑重心在线滑动落点，严格 16 步）
 python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_a_b16 --set method.params.variant=plan_a --set method.params.budget_steps=16
 
-# Line 4: 方案 B（纯在线，可直接共用相同 threshold 或用 replay_log 锁死与 Line 2 完全一致的刷新步）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b --set method.params.variant=plan_b
+# Line 4: 方案 B（与 Line 2 同锚点 + 频谱演化门控事后平滑，严格 16 步）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b --set method.params.variant=plan_b --set method.params.budget_steps=16
 
-# Line 5: 方案 C（纯在线，$\sigma$-进度三点高阶插值 + 残差免费重校准）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_c --set method.params.variant=plan_c
+# Line 5: 方案 C（与 Line 2 同锚点 + σ-进度高阶插值 + 残差免费重校准，严格 16 步）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_c --set method.params.variant=plan_c --set method.params.budget_steps=16
 ```
 
 ### 2. 跑 100 条子集与离线评测

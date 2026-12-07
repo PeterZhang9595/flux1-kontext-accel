@@ -131,10 +131,10 @@ src/methods/slh/
 | 对比线 | 配置说明 | 说明 |
 | :--- | :--- | :--- |
 | **1. Baseline** | 50 步原版 `FLUX.1-Kontext` | 直接复用团队已跑好的基准结果作为画质参考真值与 `1.00×` 速度标尺 |
-| **2. SeaCache + PoSTCache** | 基础拼接基线（SeaCache 在线选锚 + 原版步号线性事后平滑） | 不含任何额外改进的强对比基线，直接检验方案 A / B / C 各自净增益 |
-| **3. 方案 A** | **`SeaCache + PoSTCache`** + 编辑重心 PVR 骨架 & 免调参编辑重心在线落点 | 聚焦**锚点调度**改进（需要 10 条一次性离线校准轨迹） |
-| **4. 方案 B** | **`SeaCache + PoSTCache`** + 频谱演化门控事后平滑 $\tilde{G}_{k \mid b}(f)$ | 聚焦**频域回传**改进（纯在线，零离线标定） |
-| **5. 方案 C** | **`SeaCache + PoSTCache`** + $\sigma$-进度高阶插值 & 残差空间免费重校准 | 聚焦**积分精度与锚点一致性**改进（纯在线，零离线标定） |
+| **2. SeaCache + PoSTCache** | 基础拼接基线（原版全图 PVR `K_full` + SeaCache 残差提案 + 原版步号线性事后平滑） | 严格锁死 `budget_steps`，无任何额外改进的强基线，直接检验方案 A / B / C 各自净增益 |
+| **3. 方案 A** | **`SeaCache + PoSTCache`** + 编辑重心 PVR `K_edit` 骨架 & 免调参编辑重心在线滑动落点 | 聚焦**锚点调度**改进（严格同预算 `budget_steps`） |
+| **4. 方案 B** | **`SeaCache + PoSTCache`** + 频谱演化门控事后平滑 $\tilde{G}_{k \mid b}(f)$ | 与 Line 2 **锚点完全一致**，聚焦**频域回传**改进 |
+| **5. 方案 C** | **`SeaCache + PoSTCache`** + $\sigma$-进度高阶插值 & 残差空间免费重校准 | 与 Line 2 **锚点完全一致**，聚焦**积分精度与锚点一致性**改进 |
 
 ### 实施步骤
 1. **离线校准（一次性）**：在 `kontext_bench` 上用 `calibrate.py` 采集 10 条完整轨迹，生成 `K` 与 `K_edit` 标定文件（~22 KiB）。

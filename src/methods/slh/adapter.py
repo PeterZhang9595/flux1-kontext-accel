@@ -102,9 +102,15 @@ class Adapter(BaseAdapter):
                         self._replay_rows[str(row["sample_id"])] = row
 
         # Derived capability flags per variant
+        # All PoSTCache variants strictly lock `budget_steps` via PVR (matching PoSTCache paper):
+        # - seapost_base / plan_b / plan_c: standard static full-image PVR (identical anchor steps!)
+        # - plan_a / plan_abc:              edit-salience PVR (K_edit) + adaptive sliding/flex anchors
+        # - seacache:                       pure forward online threshold SeaCache
         self._use_smoothing = self.variant != "seacache"
-        self._use_pvr = self.variant in ("plan_a", "plan_abc")
-        self._use_edit_weights = self.variant in ("plan_a", "plan_abc")
+        self._use_pvr = self.variant != "seacache"
+        self._effective_pvr_mode = self.plan_a_mode if self.variant in ("plan_a", "plan_abc") else "static_pvr"
+        self._effective_edit_kernel = self.use_edit_kernel if self.variant in ("plan_a", "plan_abc") else False
+        self._use_edit_weights = self.variant in ("plan_a", "plan_abc") and self._effective_pvr_mode != "static_pvr"
         self._use_spectral_smooth = self.variant in ("plan_b", "plan_abc")
         self._use_high_order = self.variant in ("plan_c", "plan_abc")
         self._use_recalibration = self.variant in ("plan_c", "plan_abc") and self.recalibrate_anchor
@@ -219,7 +225,7 @@ class Adapter(BaseAdapter):
 
     def _setup_pvr_schedule(self, total_steps: int) -> None:
         if self._profile is not None:
-            kernel = self._profile.kernel_edit if self.use_edit_kernel else self._profile.kernel_full
+            kernel = self._profile.kernel_edit if self._effective_edit_kernel else self._profile.kernel_full
             prof_steps = self._profile.num_steps
             prof_sigmas = self._profile.sigmas
             traces = self._profile.sea_edit_dists
@@ -239,7 +245,7 @@ class Adapter(BaseAdapter):
         prefix = default_dense_prefix(budget, prof_steps) if self.dense_prefix is None else self.dense_prefix
         prefix = max(1, min(prefix, budget - 1))
 
-        if self.plan_a_mode == "flex":
+        if self._effective_pvr_mode == "flex":
             eff_flex = max(0, min(self.flex_steps, budget - prefix - 1))
             base_budget = budget - eff_flex
             base_anchors = select_pvr_anchors(
@@ -267,7 +273,7 @@ class Adapter(BaseAdapter):
                 temporal_power=self.temporal_power,
             )
             anchors = resize_anchors(anchors, prof_steps, total_steps)
-            if self.plan_a_mode == "sliding":
+            if self._effective_pvr_mode == "sliding":
                 scaled_prefix = max(1, int(round(prefix * total_steps / max(prof_steps, 1))))
                 self._fixed_anchors, self._sliding_windows = build_sliding_windows(
                     anchors, total_steps, scaled_prefix, radius=self.slide_radius
@@ -365,10 +371,10 @@ class Adapter(BaseAdapter):
             self._distance = 0.0
             return True
 
-        if self.plan_a_mode == "static_pvr":
+        if self._effective_pvr_mode == "static_pvr":
             return False
 
-        if self.plan_a_mode == "sliding":
+        if self._effective_pvr_mode == "sliding":
             # Advance past any expired windows (safety guard)
             while self._active_win_idx < len(self._sliding_windows) and step_idx > self._sliding_windows[self._active_win_idx][2]:
                 self._active_win_idx += 1
@@ -525,7 +531,7 @@ class Adapter(BaseAdapter):
         need_probe = (
             self._replay_steps is None
             and step < total_steps
-            and not (self._use_pvr and self.plan_a_mode == "static_pvr")
+            and not (self._use_pvr and self._effective_pvr_mode == "static_pvr")
         )
         cond_embedding: tuple[torch.Tensor, torch.Tensor] | None = None
         step_dist: float | None = None
@@ -645,7 +651,7 @@ class Adapter(BaseAdapter):
             "recalibrated_anchors": self._recalibrated_anchors,
             "fallback_steps": self._fallback_steps,
         }
-        if self._use_pvr and self.plan_a_mode == "flex":
+        if self._use_pvr and self._effective_pvr_mode == "flex":
             metrics["flex_used"] = self._flex_used
             metrics["flex_threshold"] = self._flex_threshold
         self._reset_sample()
