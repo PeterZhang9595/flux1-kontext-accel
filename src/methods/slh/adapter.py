@@ -24,7 +24,7 @@ class Adapter(BaseAdapter):
         self.power_exp = float(self.params.get("power_exp", 2.0))
         self.pool_steps = int(self.params.get("pool_early_steps", 10))
         self.pooling_mode = self.params.get("pooling_mode", "uniform")
-        self.pool_reference = bool(self.params.get("pool_reference", True))
+        self.pool_reference = bool(self.params.get("pool_reference", False))
         self.window_batch_size = int(self.params.get("window_batch_size", 16))
         if self.window_batch_size < 1:
             raise ValueError("window_batch_size must be positive.")
@@ -171,7 +171,10 @@ class Adapter(BaseAdapter):
         if attention_mode != "full":
             assert layout is not None
             if branch not in self._pool_plans:
-                self._pool_plans[branch] = layout.plan(text_ids, transformer.pos_embed)
+                self._pool_plans[branch] = layout.plan(
+                    text_ids, transformer.pos_embed,
+                    bias_dtype=noisy_input.dtype if self.pooling_mode == "uniform" else None,
+                )
             self._pool.plan = self._pool_plans[branch]
             self._pool.use_windows = attention_mode == "windowed"
 

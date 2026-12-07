@@ -10,12 +10,14 @@ SeaCache 在首个 Transformer block 的 attention 前取目标图的时间调�
 
 | 去噪步（从 1 开始） | 方案一 `uniform` | 方案二 `windowed` |
 | --- | --- | --- |
-| 1–10 | 刷新时整张图的 K/V 做 `2×2` AvgPool | 和方案一相同 |
+| 1–10 | 刷新时对目标图 K/V 做 `2×2` AvgPool，保留完整参考图 K/V | 目标图与参考图 K/V 均做 `2×2` AvgPool |
 | 11 | 强制刷新，使用全量注意力 | SeaCache 正常判断，刷新时使用窗口稀疏注意力 |
 | 12–49 | SeaCache 正常判断，刷新时使用全量注意力 | SeaCache 正常判断，刷新时使用窗口稀疏注意力 |
 | 50 | 强制刷新，使用全量注意力 | 强制刷新，使用全量注意力 |
 
 第一步固定刷新。方案二跨过第 10 步后，若 SeaCache 判定复用，继续用已有残差，直到下一次自然刷新或末步。实际总步数取采样器时间序列的长度，末步规则也适用于短步数推理。
+
+方案一在 softmax 前给每个池化 K 的分数加上 `log(n)`，其中 `n` 是实际合并的 token 数。完整块取 4，边界块按实际大小计数，文本和原分辨率参考图取 1。该修正补偿合并造成的权重损失，块内特征和位置仍由一个 token 近似。
 
 ## 方案二的窗口注意力
 
@@ -46,7 +48,7 @@ K 在归一化后、RoPE 前池化，池化后的 K 使用实际参与平均的 
 | `window_batch_size` | `16` | 方案二每次 SDPA 的窗口数上限。默认单图推理时即为单批最多并行的窗口数。 |
 | `force_refresh_step` | `null` | 方案二可显式指定额外刷新步，步号从 1 开始。方案一开启池化时固定在 `k+1` 完成切换，显式值也必须为 `k+1`。 |
 | `replay_log` | `null` | 可选的 `per_sample_perf.jsonl` 路径。使用同一数据集和 split，按 `sample_id` 读取 `method_metrics.refresh_steps`，并校验 seed、目标尺寸和总步数。模式固定的刷新步仍生效。 |
-| `pool_reference` | `true` | 兼容旧配置，也可通过覆盖传入。仅方案一读取该字段。`false` 时前期参考图 K/V 保持原始分辨率。 |
+| `pool_reference` | `false` | 方案一默认保留完整参考图 K/V。设为 `true` 时也池化参考图，并按实际合并数修正其权重。 |
 
 运行 K/V 池化要求使用标准 FLUX attention processor、原生 SDPA 和独立 Q/K/V 投影。团队基准配置关闭了模型内置缓存与 `torch.compile`。传入自定义 `joint_attention_kwargs` 时，适配器将该步交回引擎的原生流程。
 

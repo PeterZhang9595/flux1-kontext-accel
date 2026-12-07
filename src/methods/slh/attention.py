@@ -66,6 +66,7 @@ class AttentionPlan:
     text_length: int
     pooled_rotary: tuple[torch.Tensor, torch.Tensor]
     batches: tuple[WindowBatch, ...]
+    key_log_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -181,7 +182,9 @@ class PoolingLayout:
             dim=1,
         )
 
-    def plan(self, text_ids: torch.Tensor, pos_embed: Any) -> AttentionPlan:
+    def plan(
+        self, text_ids: torch.Tensor, pos_embed: Any, *, bias_dtype: torch.dtype | None = None
+    ) -> AttentionPlan:
         text_length = len(text_ids)
         text_indices = torch.arange(text_length, device=text_ids.device)
         batches = tuple(
@@ -197,7 +200,19 @@ class PoolingLayout:
             for batch in self.batches
         )
         key_ids = torch.cat([text_ids.float(), self.image_key_ids], dim=0)
-        return AttentionPlan(text_length, pos_embed(key_ids), batches)
+        key_log_counts = None
+        if bias_dtype is not None:
+            # One merged key stands for all source tokens in its pooling cell.
+            # Partial cells on odd-sized grids cover fewer than factor**2 tokens.
+            counts = [torch.ones_like(text_indices)]
+            for grid, factor in zip(self.grids, self.factors):
+                rows = torch.arange(0, grid.height, factor, device=text_ids.device)
+                cols = torch.arange(0, grid.width, factor, device=text_ids.device)
+                heights = (grid.height - rows).clamp_max(factor)
+                widths = (grid.width - cols).clamp_max(factor)
+                counts.append(torch.outer(heights, widths).flatten())
+            key_log_counts = torch.cat(counts).float().log().to(bias_dtype).view(1, 1, 1, -1)
+        return AttentionPlan(text_length, pos_embed(key_ids), batches, key_log_counts)
 
 
 @dataclass
@@ -327,7 +342,9 @@ class PooledKVProcessor:
             )
             output = torch.cat([text_output.transpose(1, 2), image_output], dim=1)
         else:
-            output = F.scaled_dot_product_attention(query, coarse_key, coarse_value).transpose(1, 2)
+            output = F.scaled_dot_product_attention(
+                query, coarse_key, coarse_value, attn_mask=plan.key_log_counts
+            ).transpose(1, 2)
 
         output = output.flatten(2).to(query.dtype)
         if encoder_hidden_states is None:

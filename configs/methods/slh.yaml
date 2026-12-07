@@ -13,6 +13,8 @@ method:
     # distant reference windows. Other distant K/V use 2x2 pooling.
     # uniform later uses full attention.
     pooling_mode: windowed
+    # Uniform mode keeps reference K/V at full resolution by default.
+    pool_reference: false
     # In windowed mode, the next refresh after this window uses sparse attention.
     # The final step always uses full attention.
     # 0 runs SeaCache without K/V pooling.
