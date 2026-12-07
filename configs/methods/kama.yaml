@@ -36,7 +36,7 @@ method:
     hap_window: 0
 
     # 逐步结构化日志（每步输出 mode/reason/risk 统计）
-    verbose_log: false
+    verbose_log: true
 
 # 如你的方法需要修改 pipeline / scheduler / attention / cache 等公共配置，直接在下方按需覆盖即可：
 # pipeline:
