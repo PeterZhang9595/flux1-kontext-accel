@@ -1,13 +1,16 @@
 """
-One-time offline calibration for Scheme A (Edit-Salience PVR).
+One-time offline calibration for SLH (Evolved Plan A + New Plan B).
 
-Collects N complete 50-step trajectories from non-overlapping Kontext samples,
-computes the edit-salience weighted cross-timestep covariance kernel K_edit
-(plus unweighted K_full and online edit-weighted SEA distance traces), and saves
-a compact (~22 KiB) JSON profile under `src/methods/slh/profiles/`.
+Collects N complete 50-step trajectories from non-overlapping Kontext samples, computes:
+- Temporal-centered velocity covariance kernels (K_edit, K_bg, K_full) preserving global DC drift
+- Temporal-centered 3072-d DiT residual covariance kernels (K_res_edit, K_res_bg, K_res_full) for M3+M5
+- Online edit-weighted SEA distance traces for M2 Elastic-PVR binary-search calibration
+
+Saves a compact (~55 KiB) JSON profile under `src/methods/slh/profiles/`.
 
 Usage (from repository root on RTX 4090 host):
     python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 10
+    python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 2 --probe-tweedie
 """
 
 from __future__ import annotations
@@ -20,7 +23,6 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from src.config import load_config
 from src.engine.builder import build_base_pipeline
@@ -29,6 +31,7 @@ from src.methods.base import BaseAdapter, DenoiseContext
 from src.methods.slh.core import (
     ImageGrid,
     SeaFilter,
+    align_reference_latents,
     compute_edit_weights,
     weighted_relative_l1,
 )
@@ -87,17 +90,57 @@ def select_calibration_samples(
     return selected
 
 
+def temporal_weighted_gram(
+    seq: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    chunk_tokens: int = 256,
+) -> np.ndarray:
+    """
+    Compute the PSD [T, T] cross-timestep covariance kernel by centering each spatial token
+    and channel around its *temporal* mean:
+        delta_z(t, s, c) = z(t, s, c) - mean_t z(t, s, c)
+        K_{ij} = (1 / C) * sum_s w_s * <delta_z(i, s), delta_z(j, s)>
+
+    Unlike spatial-mean centering, temporal-mean centering:
+    1. Preserves global DC tone/lighting velocity evolution across timesteps;
+    2. Works seamlessly across arbitrary multi-aspect Kontext resolution buckets;
+    3. Gives algebraically exact empirical MMSE Kriging gains g*_{k|a,b} for all (a, k, b).
+
+    Processes spatial tokens in chunks to keep peak RAM tiny even for 3072-d residuals.
+    """
+    t_steps, seq_len, channels = seq.shape
+    w = weights.float()
+    w = w / w.sum().clamp_min(1e-12)
+    gram = np.zeros((t_steps, t_steps), dtype=np.float64)
+
+    for start in range(0, seq_len, chunk_tokens):
+        end = min(start + chunk_tokens, seq_len)
+        blk = seq[:, start:end, :].float()  # [T, chunk, C]
+        blk = blk - blk.mean(dim=0, keepdim=True)
+        w_sqrt = w[start:end].sqrt()[None, :, None]
+        flat = (blk * w_sqrt).reshape(t_steps, -1).to(torch.float64)
+        gram += (flat @ flat.T).numpy()
+
+    gram /= float(max(channels, 1))
+    return 0.5 * (gram + gram.T)
+
+
 class _CalibrationRecorder(BaseAdapter):
-    """Records full-step velocity trajectories and edit-weighted SEA probes without altering outputs."""
+    """Records full-step velocity & deep-residual trajectories and edit-weighted SEA probes."""
 
     name = "slh_calibrator"
 
-    def __init__(self, cfg: dict[str, Any], power_exp: float = 2.0, edit_bg_floor: float = 0.15) -> None:
+    def __init__(self, cfg: dict[str, Any], power_exp: float = 2.0, edit_bg_floor: float = 0.30) -> None:
         super().__init__(cfg)
         self.power_exp = float(power_exp)
         self.edit_bg_floor = float(edit_bg_floor)
         self.kernel_edit_sum: np.ndarray | None = None
+        self.kernel_bg_sum: np.ndarray | None = None
         self.kernel_full_sum: np.ndarray | None = None
+        self.kernel_res_edit_sum: np.ndarray | None = None
+        self.kernel_res_bg_sum: np.ndarray | None = None
+        self.kernel_res_full_sum: np.ndarray | None = None
         self.num_recorded: int = 0
         self.ref_sigmas: list[float] = []
         self.sea_edit_dists: list[list[float]] = []
@@ -105,6 +148,7 @@ class _CalibrationRecorder(BaseAdapter):
 
     def _reset_traj(self) -> None:
         self._velocities: list[torch.Tensor] = []
+        self._residuals_traj: list[torch.Tensor] = []
         self._sigmas_full: list[float] = []
         self._sea_filter: SeaFilter | None = None
         self._target_grid: ImageGrid | None = None
@@ -165,24 +209,43 @@ class _CalibrationRecorder(BaseAdapter):
         self._indicator = indicator
         del modulated, hidden, temb
 
-        # Full baseline DiT forward
+        # Full baseline DiT forward with lightweight residual capture
+        transformer = ctx.pipe.transformer
         noisy_input = (
             torch.cat([latents, ctx.image_latents], dim=1) if ctx.image_latents is not None else latents
         )
-        velocity = ctx.pipe.transformer(
-            hidden_states=noisy_input,
-            timestep=model_timestep,
-            guidance=ctx.guidance,
-            pooled_projections=ctx.pooled_prompt_embeds,
-            encoder_hidden_states=ctx.prompt_embeds,
-            txt_ids=ctx.text_ids,
-            img_ids=ctx.latent_ids,
-            joint_attention_kwargs=ctx.joint_attention_kwargs,
-            return_dict=False,
-        )[0][:, :target_len]
+        embedded_target: torch.Tensor | None = None
+        captured_residual: torch.Tensor | None = None
+
+        def capture_embedding(_module: Any, _args: Any, output: torch.Tensor) -> None:
+            nonlocal embedded_target
+            embedded_target = output[:, :target_len]
+
+        def capture_residual(_module: Any, args: tuple[torch.Tensor, ...]) -> None:
+            nonlocal captured_residual
+            assert embedded_target is not None
+            captured_residual = (args[0][:, :target_len] - embedded_target).detach().to(torch.bfloat16).cpu()
+
+        emb_hook = transformer.x_embedder.register_forward_hook(capture_embedding)
+        res_hook = transformer.norm_out.register_forward_pre_hook(capture_residual)
+        try:
+            velocity = transformer(
+                hidden_states=noisy_input,
+                timestep=model_timestep,
+                guidance=ctx.guidance,
+                pooled_projections=ctx.pooled_prompt_embeds,
+                encoder_hidden_states=ctx.prompt_embeds,
+                txt_ids=ctx.text_ids,
+                img_ids=ctx.latent_ids,
+                joint_attention_kwargs=ctx.joint_attention_kwargs,
+                return_dict=False,
+            )[0][:, :target_len]
+        finally:
+            emb_hook.remove()
+            res_hook.remove()
 
         if ctx.do_true_cfg:
-            neg_velocity = ctx.pipe.transformer(
+            neg_velocity = transformer(
                 hidden_states=noisy_input,
                 timestep=model_timestep,
                 guidance=ctx.guidance,
@@ -196,6 +259,9 @@ class _CalibrationRecorder(BaseAdapter):
             velocity = neg_velocity + ctx.true_cfg_scale * (velocity - neg_velocity)
 
         self._velocities.append(velocity.detach().float().cpu())
+        if captured_residual is not None:
+            self._residuals_traj.append(captured_residual)
+
         self._edit_weights = compute_edit_weights(
             latents,
             velocity,
@@ -213,49 +279,64 @@ class _CalibrationRecorder(BaseAdapter):
 
     def _accumulate_current_trajectory(self) -> None:
         assert self._target_grid is not None
-        # Stack to [T, S, C] on CPU fp32 (batch=1)
         u = torch.stack([v[0] for v in self._velocities], dim=0)  # [T, S, C]
-        t_steps, seq_len, channels = u.shape
+        seq_len = u.shape[1]
 
-        # Compute final edit-salience weight W(h, w) + bg_floor from |x_0 - x_ref|
         if self._final_latents is not None and self._ref_latents is not None:
             x0 = self._final_latents[0]  # [S, C]
-            ref = self._ref_latents[0].detach().float().cpu()
-            if ref.shape[0] != seq_len and self._ref_grid is not None:
-                ref_2d = ref.transpose(0, 1).reshape(1, channels, self._ref_grid.height, self._ref_grid.width)
-                ref_2d = F.interpolate(
-                    ref_2d,
-                    size=(self._target_grid.height, self._target_grid.width),
-                    mode="bilinear",
-                    align_corners=False,
-                )
-                ref = ref_2d[0].flatten(1).transpose(0, 1)
-            diff = (x0 - ref).norm(dim=-1)  # [S]
-            scale = torch.quantile(diff, 0.95).clamp_min(1e-6)
-            w_edit = (diff / scale).clamp(0.0, 1.0) + self.edit_bg_floor
+            ref_aligned = align_reference_latents(
+                self._ref_latents.detach().float().cpu(), self._target_grid, self._ref_grid
+            )
+            if ref_aligned is not None:
+                ref = ref_aligned[0]
+                diff = (x0 - ref).norm(dim=-1)  # [S]
+                scale = torch.quantile(diff, 0.95).clamp_min(1e-6)
+                salience = (diff / scale).clamp(0.0, 1.0)
+                w_edit = salience + self.edit_bg_floor
+                w_bg = (1.0 - salience) + 0.05
+            else:
+                w_edit = torch.ones(seq_len, dtype=torch.float32)
+                w_bg = torch.ones(seq_len, dtype=torch.float32)
         else:
             w_edit = torch.ones(seq_len, dtype=torch.float32)
+            w_bg = torch.ones(seq_len, dtype=torch.float32)
 
-        w_edit = w_edit / w_edit.sum().clamp_min(1e-12)  # [S], sum == 1
-        w_unif = torch.full((seq_len,), 1.0 / seq_len, dtype=torch.float32)
+        w_unif = torch.ones(seq_len, dtype=torch.float32)
 
-        def weighted_gram(weights: torch.Tensor) -> np.ndarray:
-            mean_u = (u * weights[None, :, None]).sum(dim=1, keepdim=True)  # [T, 1, C]
-            centered = (u - mean_u) * weights.sqrt()[None, :, None]  # [T, S, C]
-            flat = centered.reshape(t_steps, -1).to(torch.float64)
-            gram = (flat @ flat.T) / float(channels)
-            return gram.numpy()
+        k_edit = temporal_weighted_gram(u, w_edit)
+        k_bg = temporal_weighted_gram(u, w_bg)
+        k_full = temporal_weighted_gram(u, w_unif)
 
-        k_edit = weighted_gram(w_edit)
-        k_full = weighted_gram(w_unif)
+        has_res = len(self._residuals_traj) == len(self._velocities)
+        if has_res:
+            r_seq = torch.stack([r[0] for r in self._residuals_traj], dim=0)  # [T, S, 3072] bf16
+            k_res_edit = temporal_weighted_gram(r_seq, w_edit)
+            k_res_bg = temporal_weighted_gram(r_seq, w_bg)
+            k_res_full = temporal_weighted_gram(r_seq, w_unif)
+            del r_seq
+        else:
+            k_res_edit = k_res_bg = k_res_full = None
+
         if self.kernel_edit_sum is None:
             self.kernel_edit_sum = k_edit
+            self.kernel_bg_sum = k_bg
             self.kernel_full_sum = k_full
+            self.kernel_res_edit_sum = k_res_edit
+            self.kernel_res_bg_sum = k_res_bg
+            self.kernel_res_full_sum = k_res_full
             self.ref_sigmas = list(self._sigmas_full)
         else:
             self.kernel_edit_sum += k_edit
-            assert self.kernel_full_sum is not None
+            assert self.kernel_bg_sum is not None and self.kernel_full_sum is not None
+            self.kernel_bg_sum += k_bg
             self.kernel_full_sum += k_full
+            if has_res and self.kernel_res_edit_sum is not None:
+                assert self.kernel_res_bg_sum is not None and self.kernel_res_full_sum is not None
+                assert k_res_edit is not None and k_res_bg is not None and k_res_full is not None
+                self.kernel_res_edit_sum += k_res_edit
+                self.kernel_res_bg_sum += k_res_bg
+                self.kernel_res_full_sum += k_res_full
+
         self.num_recorded += 1
         self.sea_edit_dists.append(list(self._step_dists))
 
@@ -267,7 +348,7 @@ class _CalibrationRecorder(BaseAdapter):
 
     def build_profile(self, metadata: dict[str, Any]) -> PVRProfile:
         assert self.kernel_edit_sum is not None and self.kernel_full_sum is not None
-        n = max(self.num_recorded, 1)
+        n = float(max(self.num_recorded, 1))
         return PVRProfile(
             num_steps=self.kernel_edit_sum.shape[0],
             kernel_edit=self.kernel_edit_sum / n,
@@ -275,22 +356,117 @@ class _CalibrationRecorder(BaseAdapter):
             sigmas=self.ref_sigmas,
             sea_edit_dists=self.sea_edit_dists,
             metadata=metadata,
+            kernel_bg=(self.kernel_bg_sum / n) if self.kernel_bg_sum is not None else None,
+            kernel_res_edit=(self.kernel_res_edit_sum / n) if self.kernel_res_edit_sum is not None else None,
+            kernel_res_bg=(self.kernel_res_bg_sum / n) if self.kernel_res_bg_sum is not None else None,
+            kernel_res_full=(self.kernel_res_full_sum / n) if self.kernel_res_full_sum is not None else None,
+        )
+
+
+def _run_tweedie_probe(cfg: dict[str, Any], pipe: Any, samples: list[dict[str, Any]], data_dir: Path) -> None:
+    """
+    Lightweight empirical verification for M4 (Tweedie-Recal):
+    Measures cosine alignment and optimal least-squares alpha* between true fresh-anchor residual
+    (u_fresh - u_bar) and (x_hat - x_tilde) / sigma_b separately on background vs edit tokens.
+    """
+    from src.methods.slh.adapter import Adapter
+    from src.methods.slh.core import compute_edit_salience
+
+    probe_cfg = json.loads(json.dumps(cfg))
+    probe_cfg.setdefault("method", {})["name"] = "slh"
+    probe_cfg["method"]["params"] = {
+        "variant": "plan_b",
+        "budget_steps": 16,
+        "use_residual_smooth": True,
+        "use_tweedie_recal": False,
+        "use_kriging_gain": False,
+    }
+    adapter = Adapter(probe_cfg)
+    stats = {"bg": [], "edit": []}
+
+    orig_smooth = adapter._smooth_and_reintegrate
+
+    def hooked_smooth(ctx: DenoiseContext, step_idx: int, u_bar_b: torch.Tensor, tilde_u_b: torch.Tensor | None) -> torch.Tensor:
+        x_tilde = ctx.latents
+        x_hat = orig_smooth(ctx, step_idx, u_bar_b, tilde_u_b)
+        sigma_b = adapter._sigmas_full[step_idx]
+        if sigma_b >= 0.10:
+            model_t = ctx.timesteps[step_idx].expand(x_hat.shape[0]).to(x_hat.dtype) / 1000
+            noisy_fresh = torch.cat([x_hat, ctx.image_latents], dim=1) if ctx.image_latents is not None else x_hat
+            target_len = x_hat.shape[1]
+            u_fresh = ctx.pipe.transformer(
+                hidden_states=noisy_fresh,
+                timestep=model_t,
+                guidance=ctx.guidance,
+                pooled_projections=ctx.pooled_prompt_embeds,
+                encoder_hidden_states=ctx.prompt_embeds,
+                txt_ids=ctx.text_ids,
+                img_ids=ctx.latent_ids,
+                return_dict=False,
+            )[0][:, :target_len]
+            du_true = (u_fresh - u_bar_b).float()
+            dx_scaled = (x_hat - x_tilde).float() / max(sigma_b, 0.10)
+            sal = compute_edit_salience(
+                x_tilde, u_bar_b, sigma_b, ctx.image_latents, adapter._target_grid, adapter._ref_grid
+            )
+            if sal is not None:
+                for name, mask in (("bg", (sal < 0.25).float()), ("edit", (sal >= 0.50).float())):
+                    if float(mask.sum().item()) > 10:
+                        a = du_true * mask
+                        b = dx_scaled * mask
+                        denom = float((b * b).sum().item())
+                        if denom > 1e-12:
+                            dot = float((a * b).sum().item())
+                            cos = dot / max(float(a.norm().item() * b.norm().item()), 1e-12)
+                            alpha_star = dot / denom
+                            stats[name].append((step_idx, sigma_b, cos, alpha_star))
+        return x_hat
+
+    adapter._smooth_and_reintegrate = hooked_smooth  # type: ignore[method-assign]
+    engine = KontextEngine(pipe=pipe, adapter=adapter, cfg=probe_cfg)
+    for i, row in enumerate(samples):
+        print(f"  [Tweedie Probe {i + 1}/{len(samples)}] {row['sample_id']} ...")
+        engine.generate(
+            image=data_dir / row["image_path"],
+            prompt=row.get("instruction") or row.get("prompt") or "",
+            sample_idx=int(row.get("sample_idx", i)),
+            output_type="latent",
+            enable_profiling=False,
+            sample_meta={"sample_id": row["sample_id"]},
+        )
+
+    for region in ("bg", "edit"):
+        rows = stats[region]
+        if not rows:
+            print(f"[Tweedie Probe] {region}: no observations.")
+            continue
+        mean_cos = float(np.mean([r[2] for r in rows]))
+        mean_alpha = float(np.mean([r[3] for r in rows]))
+        med_alpha = float(np.median([r[3] for r in rows]))
+        print(
+            f"[Tweedie Probe] {region:4s} ({len(rows)} anchors): "
+            f"mean_cos={mean_cos:+.4f}, mean_alpha*={mean_alpha:+.4f}, median_alpha*={med_alpha:+.4f}"
         )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Offline Edit-Salience PVR calibration for SLH Scheme A.")
+    parser = argparse.ArgumentParser(description="Offline dual-kernel & residual-kernel calibration for SLH.")
     parser.add_argument("--config", type=str, default="configs/baseline.yaml", help="Base config YAML.")
     parser.add_argument("--dataset", type=str, default="kontext_bench", help="Dataset folder under benchmarks/data/.")
     parser.add_argument("--data-root", type=str, default="benchmarks/data", help="Root directory of benchmarks.")
     parser.add_argument("--num-samples", type=int, default=10, help="Number of calibration trajectories (default: 10).")
     parser.add_argument("--power-exp", type=float, default=2.0, help="SEA power-law exponent.")
-    parser.add_argument("--edit-bg-floor", type=float, default=0.15, help="Background floor weight epsilon.")
+    parser.add_argument("--edit-bg-floor", type=float, default=0.30, help="Background floor weight epsilon (default: 0.30).")
     parser.add_argument(
         "--out",
         type=str,
         default="src/methods/slh/profiles/kontext_pvr.json",
         help="Output path for the compact PVR profile JSON.",
+    )
+    parser.add_argument(
+        "--probe-tweedie",
+        action="store_true",
+        help="Run a fast M4 Tweedie-Recal cosine & alpha* verification probe instead of kernel calibration.",
     )
     args = parser.parse_args()
 
@@ -300,6 +476,10 @@ def main() -> None:
     print(f"[SLH Calibrate] Selected {len(samples)} disjoint samples from {data_dir}.")
 
     pipe = build_base_pipeline(cfg)
+    if args.probe_tweedie:
+        _run_tweedie_probe(cfg, pipe, samples, data_dir)
+        return
+
     recorder = _CalibrationRecorder(cfg, power_exp=args.power_exp, edit_bg_floor=args.edit_bg_floor)
     engine = KontextEngine(pipe=pipe, adapter=recorder, cfg=cfg)
 
@@ -324,6 +504,8 @@ def main() -> None:
             "sample_ids": [str(r["sample_id"]) for r in samples],
             "power_exp": args.power_exp,
             "edit_bg_floor": args.edit_bg_floor,
+            "centering": "temporal_mean",
+            "has_residual_kernels": recorder.kernel_res_edit_sum is not None,
         }
     )
     out_path = profile.save(args.out)

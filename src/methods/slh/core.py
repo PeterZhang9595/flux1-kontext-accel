@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,10 +31,7 @@ class SeaFilter:
     """
     Spectral-Evolution-Aware (SEA) Wiener filter for packed 2D image tokens.
 
-    Supports:
-    - Mean-normalized separable gain (`__call__`) for scale-stable SeaCache probing.
-    - DC-normalized radial passband (`dc_response` & `transfer_ratio`) in [0, 1] for
-      non-overshooting spectral-gated postdictive smoothing (Scheme B).
+    Uses mean-normalized separable gain for scale-stable SeaCache online probing.
     """
 
     def __init__(self, height: int, width: int, device: torch.device, power_exp: float = 2.0) -> None:
@@ -43,10 +41,6 @@ class SeaFilter:
         col_freq = torch.fft.fftfreq(width, device=device, dtype=torch.float32)
         self.row_power = row_freq.abs().pow(self.power_exp)
         self.col_power = col_freq.abs().pow(self.power_exp)
-
-        col_rfft = torch.fft.rfftfreq(width, device=device, dtype=torch.float32)
-        radial_sq = row_freq[:, None].square() + col_rfft[None, :].square()
-        self.radial_power = radial_sq.clamp_min(0.0).pow(0.5 * self.power_exp)
 
     def __call__(self, tokens: torch.Tensor, sigma: float) -> torch.Tensor:
         """Apply mean-normalized separable SEA filter -> [B, C, H, W] float32."""
@@ -61,28 +55,6 @@ class SeaFilter:
         spatial = tokens.transpose(1, 2).reshape(tokens.shape[0], tokens.shape[-1], *self.shape)
         spectrum = torch.fft.rfft2(spatial.float().contiguous())
         return torch.fft.irfft2(spectrum * gain, s=self.shape)
-
-    def dc_response(self, sigma: float) -> torch.Tensor:
-        """DC-normalized radial Wiener passband G_tilde(f) in [0, 1]."""
-        sigma = min(max(float(sigma), 1e-6), 1.0 - 1e-6)
-        signal_sq = (1.0 - sigma) ** 2
-        return signal_sq / (signal_sq + (sigma**2) * self.radial_power)
-
-    def transfer_ratio(self, sigma_k: float, sigma_b: float) -> torch.Tensor:
-        """Cross-step spectral transfer ratio G_tilde_{k|b}(f) = min(1, G_k / G_b) in [0, 1]."""
-        g_k = self.dc_response(sigma_k)
-        g_b = self.dc_response(sigma_b).clamp_min(1e-6)
-        return (g_k / g_b).clamp(0.0, 1.0)
-
-    def rfft2_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Transform packed tokens [B, H*W, C] into 2D half-spectrum [B, C, H, W//2+1]."""
-        spatial = tokens.transpose(1, 2).reshape(tokens.shape[0], tokens.shape[-1], *self.shape)
-        return torch.fft.rfft2(spatial.float().contiguous())
-
-    def irfft2_tokens(self, spectrum: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        """Inverse-transform half-spectrum [B, C, H, W//2+1] back to packed tokens [B, H*W, C]."""
-        spatial = torch.fft.irfft2(spectrum, s=self.shape)
-        return spatial.flatten(2).transpose(1, 2).to(dtype)
 
 
 def relative_l1(current: torch.Tensor, previous: torch.Tensor) -> float:
@@ -109,6 +81,60 @@ def weighted_relative_l1(
     return float((num / den).item())
 
 
+def align_reference_latents(
+    reference_latents: torch.Tensor,
+    target_grid: ImageGrid,
+    ref_grid: ImageGrid | None = None,
+) -> torch.Tensor | None:
+    """Resize packed reference latents to match target_grid when aspect/resolution differs."""
+    ref = reference_latents.float()
+    if ref.shape[1] == target_grid.size:
+        return ref
+    if ref_grid is None:
+        return None
+    ref_2d = ref.transpose(1, 2).reshape(ref.shape[0], ref.shape[-1], ref_grid.height, ref_grid.width)
+    ref_2d = F.interpolate(ref_2d, size=(target_grid.height, target_grid.width), mode="bilinear", align_corners=False)
+    return ref_2d.flatten(2).transpose(1, 2)
+
+
+def compute_edit_salience(
+    latents: torch.Tensor,
+    velocity: torch.Tensor,
+    sigma: float,
+    reference_latents: torch.Tensor | None,
+    target_grid: ImageGrid,
+    ref_grid: ImageGrid | None = None,
+    quantile: float = 0.95,
+) -> torch.Tensor | None:
+    """
+    Compute continuous normalized edit salience S(h, w) in [0, 1] with shape [B, H*W, 1] float32
+    from one-step Flow Matching clean estimate x0_hat = x_t - sigma * u_t vs reference x_ref.
+    """
+    if reference_latents is None:
+        return None
+    x0_hat = latents.float() - float(sigma) * velocity.float()
+    ref = align_reference_latents(reference_latents, target_grid, ref_grid)
+    if ref is None:
+        return None
+
+    diff = (x0_hat - ref).norm(dim=-1)  # [B, H*W]
+    scale = torch.quantile(diff, quantile, dim=-1, keepdim=True).clamp_min(1e-6)
+    salience = (diff / scale).clamp(0.0, 1.0)
+    return salience.unsqueeze(-1)  # [B, H*W, 1]
+
+
+def salience_to_spatial_weights(
+    salience_tokens: torch.Tensor | None,
+    target_grid: ImageGrid,
+    bg_floor: float = 0.30,
+) -> torch.Tensor | None:
+    """Convert token salience [B, H*W, 1] in [0, 1] into probe weights [B, 1, H, W] in [bg_floor, 1 + bg_floor]."""
+    if salience_tokens is None:
+        return None
+    weights = salience_tokens.squeeze(-1) + float(bg_floor)
+    return weights.reshape(salience_tokens.shape[0], 1, target_grid.height, target_grid.width)
+
+
 def compute_edit_weights(
     latents: torch.Tensor,
     velocity: torch.Tensor,
@@ -116,29 +142,89 @@ def compute_edit_weights(
     reference_latents: torch.Tensor | None,
     target_grid: ImageGrid,
     ref_grid: ImageGrid | None = None,
-    bg_floor: float = 0.15,
+    bg_floor: float = 0.30,
     quantile: float = 0.95,
 ) -> torch.Tensor | None:
-    """
-    Build continuous edit-salience spatial weights W(h, w) + bg_floor in [bg_floor, 1 + bg_floor]
-    with shape [B, 1, H, W] from one-step Flow Matching clean estimate x0_hat = x_t - sigma * u_t.
-    """
-    if reference_latents is None:
-        return None
-    x0_hat = latents.float() - float(sigma) * velocity.float()
-    ref = reference_latents.float()
-    if ref.shape[1] != x0_hat.shape[1]:
-        if ref_grid is None:
-            return None
-        ref_2d = ref.transpose(1, 2).reshape(ref.shape[0], ref.shape[-1], ref_grid.height, ref_grid.width)
-        ref_2d = F.interpolate(ref_2d, size=(target_grid.height, target_grid.width), mode="bilinear", align_corners=False)
-        ref = ref_2d.flatten(2).transpose(1, 2)
+    """Convenience wrapper returning [B, 1, H, W] edit-salience spatial weights."""
+    salience = compute_edit_salience(
+        latents, velocity, sigma, reference_latents, target_grid, ref_grid, quantile=quantile
+    )
+    return salience_to_spatial_weights(salience, target_grid, bg_floor=bg_floor)
 
-    diff = (x0_hat - ref).norm(dim=-1)  # [B, H*W]
-    scale = torch.quantile(diff, quantile, dim=-1, keepdim=True).clamp_min(1e-6)
-    salience = (diff / scale).clamp(0.0, 1.0)
-    weights = salience + float(bg_floor)
-    return weights.reshape(latents.shape[0], 1, target_grid.height, target_grid.width)
+
+def compute_step_gain(
+    k: int,
+    anchor_a: int,
+    anchor_b: int,
+    sigmas: list[float] | None = None,
+    *,
+    use_sigma_progress: bool = False,
+    kriging_gain_edit: float | None = None,
+    kriging_gain_bg: float | None = None,
+    salience_tokens: torch.Tensor | None = None,
+) -> float | torch.Tensor:
+    """
+    Compute the postdictive interpolation / smoothing weight w_{k|a,b} in [0, 1].
+
+    Priority:
+    1. M5 Dual-Region Kriging (when both edit/bg gains and salience_tokens are given):
+       w(h, w) = S(h, w) * g_edit + (1 - S(h, w)) * g_bg  (shape [B, H*W, 1] float32).
+    2. M5 Single-Region Kriging scalar (when kriging_gain_bg or kriging_gain_edit is given).
+    3. Exact Flow Matching sigma-progress s_k = (sigma_k - sigma_a) / (sigma_b - sigma_a).
+    4. Original PoSTCache step-index linear progress (k - a) / (b - a).
+    """
+    if kriging_gain_edit is not None and kriging_gain_bg is not None and salience_tokens is not None:
+        g_e = float(kriging_gain_edit)
+        g_b = float(kriging_gain_bg)
+        return salience_tokens * g_e + (1.0 - salience_tokens) * g_b
+    if kriging_gain_bg is not None:
+        return float(kriging_gain_bg)
+    if kriging_gain_edit is not None:
+        return float(kriging_gain_edit)
+
+    if use_sigma_progress and sigmas is not None:
+        denom = sigmas[anchor_b] - sigmas[anchor_a]
+        if abs(denom) > 1e-12:
+            return max(0.0, min(1.0, (sigmas[k] - sigmas[anchor_a]) / denom))
+
+    return (k - anchor_a) / float(max(anchor_b - anchor_a, 1))
+
+
+def smooth_interval_velocity(
+    proposals: list[tuple[int, torch.Tensor]],
+    anchor_a: int,
+    anchor_b: int,
+    innovation_b: torch.Tensor,
+    sigmas: list[float] | None = None,
+    *,
+    use_sigma_progress: bool = False,
+    kriging_gains: dict[int, tuple[float | None, float | None]] | None = None,
+    salience_tokens: torch.Tensor | None = None,
+) -> list[tuple[int, torch.Tensor]]:
+    """
+    Velocity-space postdictive smoothing:
+        u_hat_k = u_tilde_k + w_{k|a,b} * r_b, for a < k < b.
+
+    Supports original step-index linear gain (seapost_base / plan_a), sigma-progress gain,
+    and M5 dual-region / scalar Kriging gains.
+    """
+    smoothed: list[tuple[int, torch.Tensor]] = []
+    innov_f32 = innovation_b.float()
+    for k, u_tilde_k in proposals:
+        g_edit, g_bg = kriging_gains[k] if (kriging_gains is not None and k in kriging_gains) else (None, None)
+        w = compute_step_gain(
+            k,
+            anchor_a,
+            anchor_b,
+            sigmas,
+            use_sigma_progress=use_sigma_progress,
+            kriging_gain_edit=g_edit,
+            kriging_gain_bg=g_bg,
+            salience_tokens=salience_tokens,
+        )
+        u_hat_k = (u_tilde_k.float() + w * innov_f32).to(u_tilde_k.dtype)
+        smoothed.append((k, u_hat_k))
+    return smoothed
 
 
 def smooth_interval_linear(
@@ -149,123 +235,15 @@ def smooth_interval_linear(
     sigmas: list[float] | None = None,
     use_sigma_progress: bool = False,
 ) -> list[tuple[int, torch.Tensor]]:
-    """
-    PoSTCache postdictive linear smoothing:
-    u_hat_k = u_tilde_k + w_{k|a,b} * r_b, for a < k < b.
-    """
-    smoothed: list[tuple[int, torch.Tensor]] = []
-    if use_sigma_progress and sigmas is not None:
-        denom = sigmas[anchor_b] - sigmas[anchor_a]
-        use_sigma = abs(denom) > 1e-12
-    else:
-        denom = 0.0
-        use_sigma = False
-
-    step_span = float(anchor_b - anchor_a)
-    for k, u_tilde_k in proposals:
-        if use_sigma and sigmas is not None:
-            w = max(0.0, min(1.0, (sigmas[k] - sigmas[anchor_a]) / denom))
-        else:
-            w = (k - anchor_a) / step_span
-        u_hat_k = (u_tilde_k.float() + w * innovation_b.float()).to(u_tilde_k.dtype)
-        smoothed.append((k, u_hat_k))
-    return smoothed
-
-
-def smooth_interval_spectral(
-    proposals: list[tuple[int, torch.Tensor]],
-    anchor_a: int,
-    anchor_b: int,
-    innovation_b: torch.Tensor,
-    sigmas: list[float],
-    sea_filter: SeaFilter,
-    spectral_lambda: float = 1.0,
-    use_sigma_progress: bool = False,
-) -> list[tuple[int, torch.Tensor]]:
-    """
-    Scheme B: Spectral-evolution-gated postdictive smoothing.
-
-    Modulates the backward innovation r_b in frequency domain via the DC-normalized
-    cross-step transfer ratio G_tilde_{k|b}(f) in [0, 1], preventing premature
-    high-frequency injection into earlier skipped steps while never overshooting low frequencies.
-    """
-    lam = max(0.0, min(1.0, float(spectral_lambda)))
-    if lam == 0.0:
-        return smooth_interval_linear(
-            proposals, anchor_a, anchor_b, innovation_b, sigmas=sigmas, use_sigma_progress=use_sigma_progress
-        )
-
-    r_spectrum = sea_filter.rfft2_tokens(innovation_b)
-    sigma_b = sigmas[anchor_b]
-    denom = sigmas[anchor_b] - sigmas[anchor_a]
-    use_sigma = use_sigma_progress and abs(denom) > 1e-12
-    step_span = float(anchor_b - anchor_a)
-
-    smoothed: list[tuple[int, torch.Tensor]] = []
-    for k, u_tilde_k in proposals:
-        w = max(0.0, min(1.0, (sigmas[k] - sigmas[anchor_a]) / denom)) if use_sigma else (k - anchor_a) / step_span
-        ratio = sea_filter.transfer_ratio(sigmas[k], sigma_b)
-        gate = (1.0 - lam) + lam * ratio
-        filtered_r = sea_filter.irfft2_tokens(r_spectrum * gate, dtype=torch.float32)
-        u_hat_k = (u_tilde_k.float() + w * filtered_r).to(u_tilde_k.dtype)
-        smoothed.append((k, u_hat_k))
-    return smoothed
-
-
-def smooth_interval_high_order(
-    proposals: list[tuple[int, torch.Tensor]],
-    anchor_a: int,
-    anchor_b: int,
-    innovation_b: torch.Tensor,
-    u_anchor_a: torch.Tensor,
-    u_anchor_b: torch.Tensor,
-    sigmas: list[float],
-    prev_anchor_idx: int | None = None,
-    u_anchor_prev: torch.Tensor | None = None,
-    curvature_damping: float = 0.5,
-    clamp_ratio: float = 0.5,
-) -> list[tuple[int, torch.Tensor]]:
-    """
-    Scheme C1: Sigma-progress postdictive smoothing + 3-anchor damped quadratic curvature correction.
-
-    Starts from exact sigma-progress linear smoothing (trapezoidal ODE rule), then adds a
-    damped quadratic curvature term estimated from (a_prev, a, b) along the sigma axis with
-    per-element overshoot clamping to prevent Runge oscillations on long intervals.
-    """
-    sigma_a = sigmas[anchor_a]
-    sigma_b = sigmas[anchor_b]
-    d_ab = sigma_b - sigma_a
-    if abs(d_ab) <= 1e-12:
-        return smooth_interval_linear(proposals, anchor_a, anchor_b, innovation_b)
-
-    curvature_term: torch.Tensor | None = None
-    if (
-        prev_anchor_idx is not None
-        and u_anchor_prev is not None
-        and curvature_damping > 0.0
-        and prev_anchor_idx < anchor_a
-    ):
-        sigma_prev = sigmas[prev_anchor_idx]
-        d_prev = sigma_a - sigma_prev
-        d_total = sigma_b - sigma_prev
-        if abs(d_prev) > 1e-12 and abs(d_total) > 1e-12:
-            v_prev = (u_anchor_a.float() - u_anchor_prev.float()) / d_prev
-            v_curr = (u_anchor_b.float() - u_anchor_a.float()) / d_ab
-            # Exact Lagrange quadratic weight is d_ab / d_total; scale by curvature_damping in [0, 1].
-            kappa = float(curvature_damping) * (d_ab / d_total)
-            curvature_term = kappa * d_ab * (v_prev - v_curr)
-            if clamp_ratio > 0.0:
-                bound = (u_anchor_b.float() - u_anchor_a.float()).abs() * float(clamp_ratio)
-                curvature_term = curvature_term.clamp(-bound, bound)
-
-    smoothed: list[tuple[int, torch.Tensor]] = []
-    for k, u_tilde_k in proposals:
-        s_k = max(0.0, min(1.0, (sigmas[k] - sigma_a) / d_ab))
-        u_hat_k = u_tilde_k.float() + s_k * innovation_b.float()
-        if curvature_term is not None:
-            u_hat_k = u_hat_k + (s_k * (1.0 - s_k)) * curvature_term
-        smoothed.append((k, u_hat_k.to(u_tilde_k.dtype)))
-    return smoothed
+    """Backward-compatible wrapper for scalar linear velocity smoothing."""
+    return smooth_interval_velocity(
+        proposals,
+        anchor_a,
+        anchor_b,
+        innovation_b,
+        sigmas=sigmas,
+        use_sigma_progress=use_sigma_progress,
+    )
 
 
 def reintegrate_interval(
@@ -276,11 +254,7 @@ def reintegrate_interval(
     sigmas_full: list[float],
 ) -> torch.Tensor:
     """
-    Reintegrate smoothed predictions across skipped steps (a+1 .. b-1) starting from x_{a+1}.
-
-    Uses exact fp32 Euler integration when running deterministic FlowMatchEulerDiscreteScheduler
-    (avoiding scheduler state mutation), and falls back to scheduler.step with state save/restore
-    for any other deterministic scheduler.
+    Open-loop reintegration of smoothed velocity predictions across (a+1 .. b-1) from x_{a+1}.
     """
     if not smoothed_steps:
         return x_start
@@ -305,3 +279,147 @@ def reintegrate_interval(
         if saved_step_index is not None:
             scheduler._step_index = saved_step_index
     return x
+
+
+def reintegrate_residual_interval(
+    scheduler: Any,
+    x_start: torch.Tensor,
+    skipped_indices: list[int],
+    anchor_a: int,
+    anchor_b: int,
+    residuals_a: dict[str, torch.Tensor],
+    residuals_b: dict[str, torch.Tensor],
+    timesteps: torch.Tensor,
+    sigmas_full: list[float],
+    predict_from_residuals: Callable[[torch.Tensor, dict[str, torch.Tensor], int], torch.Tensor],
+    *,
+    use_sigma_progress: bool = True,
+    kriging_gains: dict[int, tuple[float | None, float | None]] | None = None,
+    salience_tokens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    M3 (Res-PoST): Deep DiT residual-space postdictive smoothing + closed-loop AdaLN reintegration.
+
+    For each skipped step k in (a+1 .. b-1):
+      1. Interpolate the 3072-d DiT outer residual:
+           R_hat_k = (1 - w_{k|a,b}) * R_a + w_{k|a,b} * R_b
+      2. Evaluate the exact lightweight head at the *corrected* state x_hat_k and exact temb_k:
+           u_hat_k = proj_out(norm_out(x_embedder(x_hat_k) + R_hat_k, temb_k))
+      3. Advance x_hat_{k+1} = S_k(x_hat_k, u_hat_k, tau_k) in closed loop.
+    """
+    if not skipped_indices:
+        return x_start
+
+    sched_name = type(scheduler).__name__
+    is_stochastic = bool(getattr(getattr(scheduler, "config", None), "stochastic_sampling", False))
+    use_fast_euler = sched_name == "FlowMatchEulerDiscreteScheduler" and not is_stochastic
+
+    branches = [b for b in residuals_a if b in residuals_b]
+    x_dtype = x_start.dtype
+
+    if use_fast_euler:
+        x_f32 = x_start.float()
+        for k in skipped_indices:
+            g_edit, g_bg = kriging_gains[k] if (kriging_gains is not None and k in kriging_gains) else (None, None)
+            w = compute_step_gain(
+                k,
+                anchor_a,
+                anchor_b,
+                sigmas_full,
+                use_sigma_progress=use_sigma_progress,
+                kriging_gain_edit=g_edit,
+                kriging_gain_bg=g_bg,
+                salience_tokens=salience_tokens,
+            )
+            r_hat: dict[str, torch.Tensor] = {}
+            for br in branches:
+                ra = residuals_a[br]
+                rb = residuals_b[br]
+                if isinstance(w, torch.Tensor):
+                    w_cast = w.to(ra.dtype)
+                    r_hat[br] = ra + w_cast * (rb - ra)
+                else:
+                    r_hat[br] = torch.lerp(ra, rb, float(w))
+            u_hat_k = predict_from_residuals(x_f32.to(x_dtype), r_hat, k)
+            dt = sigmas_full[k + 1] - sigmas_full[k]
+            x_f32 = x_f32 + dt * u_hat_k.float()
+        return x_f32.to(x_dtype)
+
+    saved_step_index = getattr(scheduler, "_step_index", None)
+    x = x_start
+    try:
+        for k in skipped_indices:
+            g_edit, g_bg = kriging_gains[k] if (kriging_gains is not None and k in kriging_gains) else (None, None)
+            w = compute_step_gain(
+                k,
+                anchor_a,
+                anchor_b,
+                sigmas_full,
+                use_sigma_progress=use_sigma_progress,
+                kriging_gain_edit=g_edit,
+                kriging_gain_bg=g_bg,
+                salience_tokens=salience_tokens,
+            )
+            r_hat = {}
+            for br in branches:
+                ra = residuals_a[br]
+                rb = residuals_b[br]
+                if isinstance(w, torch.Tensor):
+                    w_cast = w.to(ra.dtype)
+                    r_hat[br] = ra + w_cast * (rb - ra)
+                else:
+                    r_hat[br] = torch.lerp(ra, rb, float(w))
+            u_hat_k = predict_from_residuals(x, r_hat, k)
+            if saved_step_index is not None:
+                scheduler._step_index = k
+            x = scheduler.step(u_hat_k, timesteps[k], x, return_dict=False)[0]
+    finally:
+        if saved_step_index is not None:
+            scheduler._step_index = saved_step_index
+    return x
+
+
+def apply_tweedie_recalibration(
+    u_bar_b: torch.Tensor,
+    x_tilde_b: torch.Tensor,
+    x_hat_b: torch.Tensor,
+    sigma_b: float,
+    *,
+    salience_tokens: torch.Tensor | None = None,
+    alpha_bg: float = 0.5,
+    alpha_edit: float = 0.15,
+    sigma_min: float = 0.15,
+    max_ratio: float = 0.25,
+) -> torch.Tensor:
+    """
+    M4 (Tweedie-Recal): Zero-NFE first-order Flow-Matching / Tweedie Jacobian anchor recalibration.
+
+    In Flow Matching, u(x_sigma, sigma) = (x_sigma - E[x_0 | x_sigma]) / sigma, so:
+        du / dx_sigma = (1 / sigma) * (I - ((1 - sigma) / sigma^2) Cov(x_0 | x_sigma)).
+    After postdictive reintegration moves the drifted state x_tilde_b -> x_hat_b, the stale
+    prediction u_bar_b = f_theta(x_tilde_b, sigma_b) still embeds a counter-drift bias
+    proportional to (1 - beta) / sigma_b * (x_tilde_b - x_hat_b). Removing it yields:
+        u_hat_b = u_bar_b + (alpha(h, w) / max(sigma_b, sigma_min)) * (x_hat_b - x_tilde_b)
+    where alpha_bg > alpha_edit because unedited background tokens are pinned to x_ref
+    (smaller posterior Cov(x_0 | x_sigma, x_ref)).
+
+    Runs purely on GPU with zero CPU-GPU synchronization.
+    """
+    if alpha_bg <= 0.0 and alpha_edit <= 0.0:
+        return u_bar_b
+
+    dx = x_hat_b.float() - x_tilde_b.float()
+    inv_sigma = 1.0 / max(float(sigma_b), float(sigma_min))
+    if salience_tokens is not None:
+        alpha = (1.0 - salience_tokens) * float(alpha_bg) + salience_tokens * float(alpha_edit)
+    else:
+        alpha = float(alpha_bg)
+
+    delta_u = (alpha * inv_sigma) * dx
+    if max_ratio > 0.0:
+        u_norm = u_bar_b.float().norm().clamp_min(1e-6)
+        du_norm = delta_u.norm().clamp_min(1e-12)
+        scale = (float(max_ratio) * u_norm / du_norm).clamp_max(1.0)
+        delta_u = delta_u * scale
+
+    return (u_bar_b.float() + delta_u).to(u_bar_b.dtype)

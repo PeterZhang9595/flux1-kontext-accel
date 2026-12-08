@@ -1,59 +1,78 @@
-# SLH · FLUX.1 Kontext 事后平滑轨迹缓存（SeaCache + PoSTCache）
+# SLH · FLUX.1 Kontext 事后平滑轨迹缓存（v2：方案 A v2 / 新方案 B / 联合方案 AB）
 
-[配置入口](../../../configs/methods/slh.yaml)继承团队的[基准配置](../../../configs/baseline.yaml)。完整设计思路与数学公式见 [`PLAN.md`](PLAN.md)，旧版早期均匀 K/V 池化实现保留在 [`backup_uniform/`](backup_uniform/)。
+[配置入口](../../../configs/methods/slh.yaml)继承团队的[基准配置](../../../configs/baseline.yaml)。完整设计复盘与数学推导见 [`PLAN.md`](PLAN.md)，早期均匀 K/V 池化实现保留在 [`backup_uniform/`](backup_uniform/)。
 
-## 五条对比线速览
+## 核心对比线速览（默认 `budget_steps = 16`，~`3.08×` 加速）
 
-统一通过 `method.params.variant` 切换，**四条新线均严格使用 PoSTCache 的 PVR 机制锁死 `budget_steps`（默认 16 步，零阈值调参）**：
-
-| 对比线 | `variant` | 锚点调度（严格同预算） | 事后平滑与校准 |
+| 对比线 | `variant` | 锚点调度 | 事后平滑与一致性 |
 | :--- | :--- | :--- | :--- |
 | **1. Baseline** | *(复用团队基准)* | 50 步全量 | 无 |
-| **2. SeaCache + PoSTCache** | `seapost_base` | 原版全图静态 PVR（`K_full`） | SeaCache 残差提案 + 原版步号线性事后平滑 |
-| **3. 方案 A** | `plan_a` | **编辑重心 PVR（`K_edit`）+ 编辑重心 SEA 在线滑动落点** | SeaCache 残差提案 + 原版步号线性事后平滑 |
-| **4. 方案 B** | `plan_b` | 与 Line 2 **完全相同**的原版全图 PVR | **SEA 频谱演化门控事后平滑 $\tilde{G}_{k \mid b}(f)$** |
-| **5. 方案 C** | `plan_c` | 与 Line 2 **完全相同**的原版全图 PVR | **$\sigma$-进度三锚点高阶插值 + 零 DiT 成本残差重校准** |
+| **2. SeaCache + PoSTCache** | `seapost_base` | 原版全图静态 PVR（`K_full`, `prefix=7`, 逆步长权重） | SeaCache 残差提案 + 原版步号线性平滑 |
+| **3. 方案 A v2（进化版）** | `plan_a` | **M1**（自适应短前缀 `3..5` + ODE 步长权重）+ **M2**（`strict` 单图 16 步 / `elastic` 均步 16 / `static_pvr`） | 与 Line 2 相同的原版步号线性平滑（纯隔离调度收益） |
+| **4. 新方案 B（替代旧 B/C）** | `plan_b` | 与 Line 2 **完全一致**的 16 个全图静态 PVR 锚点 | **M3**（`Res-PoST` 残差空间闭环重积分）+ **M4**（`Tweedie-Recal` 雅可比锚点修正）+ **M5**（`Kriging-Gain` 双区域 MMSE 增益），三者可独立开关 |
+| **5. 联合旗舰 AB** | `plan_ab` | 方案 A v2（M1 + M2） | 新方案 B（M3 + M4 + M5） |
 
-*(另支持 `plan_abc` 联合模式与 `seacache` 原版在线阈值模式。)*
-
----
-
-## 一、 一次性离线校准（约 5 分钟，四条新线共用同一份标定文件）
-
-在 RTX 4090 主机根目录运行（自动从 `manifest_full.jsonl` 中抽取 10 条与 `smoketest` / `subset` **完全不重叠**的跨类别样本，同时生成 `K_full` 与 `K_edit`）：
-
-```bash
-python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 10 --out src/methods/slh/profiles/kontext_pvr.json
-```
-
-*(若尚未生成该 JSON，会自动回退到解析 $\sigma$-空间核并打印提示，不会报错崩溃。)*
+*(另保留 `seacache` 纯前向在线阈值模式用于基线对照。)*
 
 ---
 
-## 二、 五条线快速运行命令（`smoketest` / `subset` 同参数）
+## 一、 一次性离线标定与可选 M4 物理探针（RTX 4090）
 
-### 1. 跑 `smoketest`（每组 10 条，四条新线均严格 16 步，零阈值试参）
+### 1. 生成 v2 双区域速度核 + 3072 维残差核标定文件（~5 分钟，~55 KiB）
 ```bash
-# Line 2: SeaCache + PoSTCache 基础拼接基线（原版全图 PVR，严格 16 步）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag seapost_base --set method.params.variant=seapost_base --set method.params.budget_steps=16
+python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 10 --edit-bg-floor 0.30 --out src/methods/slh/profiles/kontext_pvr.json
+```
+*(旧版 `kontext_pvr.json` 仍向后兼容，但重跑一次可启用时间均值中心化修复、背景核 `kernel_bg` 与 3072-d 残差核 `kernel_res_*`。)*
 
-# Line 3: 方案 A（编辑重心 PVR + 编辑重心在线滑动落点，严格 16 步）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_a_b16 --set method.params.variant=plan_a --set method.params.budget_steps=16
-
-# Line 4: 方案 B（与 Line 2 同锚点 + 频谱演化门控事后平滑，严格 16 步）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b --set method.params.variant=plan_b --set method.params.budget_steps=16
-
-# Line 5: 方案 C（与 Line 2 同锚点 + σ-进度高阶插值 + 残差免费重校准，严格 16 步）
-python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_c --set method.params.variant=plan_c --set method.params.budget_steps=16
+### 2. 可选：1 分钟 2 图探针，直接量出 M4 (`Tweedie-Recal`) 的真实余弦对齐度与最优 $\alpha^\star$
+```bash
+python -m src.methods.slh.calibrate --dataset kontext_bench --num-samples 2 --probe-tweedie
 ```
 
-### 2. 跑 100 条子集与离线评测
-将上述命令中的 `run_smoketest_infer.py` 替换为 `run_subset_infer.py`，随后运行对应评测：
+---
+
+## 二、 主对比与单因素消融命令（`smoketest` / `subset` 同参数）
+
+### 1. 方案 A v2（主线一：M1 + M2 消融）
 ```bash
-python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag seapost_base
-python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag plan_a_b16
-python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag plan_b
-python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag plan_c
+# 纯 M1 静态短前缀 + ODE 权重（单图严格 16 步，零在线探针）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_a_v2_static --set method.params.variant=plan_a --set method.params.plan_a_mode=static_pvr --set method.params.budget_steps=16
+
+# M1 + M2 strict（自适应短前缀 + ODE 权重 + 修复滑窗，单图严格 16 步）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_a_v2_strict --set method.params.variant=plan_a --set method.params.plan_a_mode=strict --set method.params.budget_steps=16
+
+# M1 + M2 elastic（自适应短前缀 + ODE 权重 + 跨样本弹性预算，全集均步 16.0）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_a_v2_elastic --set method.params.variant=plan_a --set method.params.plan_a_mode=elastic --set method.params.budget_steps=16
+```
+
+### 2. 新方案 B（主线二：M3 / M4 / M5 同锚点单因素消融 & 全开）
+```bash
+# 仅 M3 (Res-PoST: 3072-d 残差空间闭环 AdaLN 重积分)
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b_m3_res --set method.params.variant=plan_b --set method.params.use_residual_smooth=true --set method.params.use_tweedie_recal=false --set method.params.use_kriging_gain=false
+
+# 仅 M4 (Tweedie-Recal: Flow-Matching 雅可比零成本锚点修正)
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b_m4_tweedie --set method.params.variant=plan_b --set method.params.use_residual_smooth=false --set method.params.use_tweedie_recal=true --set method.params.use_kriging_gain=false
+
+# 仅 M5 (Kriging-Gain: 双区域 MMSE 平滑增益，速度空间)
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b_m5_kriging --set method.params.variant=plan_b --set method.params.use_residual_smooth=false --set method.params.use_tweedie_recal=false --set method.params.use_kriging_gain=true
+
+# 新方案 B 全开 (M3 + M4 + M5)
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_b_v2_full --set method.params.variant=plan_b --set method.params.use_residual_smooth=true --set method.params.use_tweedie_recal=true --set method.params.use_kriging_gain=true
+```
+
+### 3. 联合旗舰 `plan_ab`（进化版 A + 新方案 B）
+```bash
+# strict 模式（单图严格 16 步）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_ab_strict --set method.params.variant=plan_ab --set method.params.plan_a_mode=strict --set method.params.budget_steps=16
+
+# elastic 模式（全集均步 16.0）
+python scripts/run_smoketest_infer.py --config configs/methods/slh.yaml --dataset kontext_bench --tag plan_ab_elastic --set method.params.variant=plan_ab --set method.params.plan_a_mode=elastic --set method.params.budget_steps=16
+```
+
+### 4. 子集 100 条推理与评测
+将上述命令中的 `run_smoketest_infer.py` 替换为 `run_subset_infer.py`，然后运行：
+```bash
+python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag <tag_name>
 ```
 
 ---
@@ -62,9 +81,9 @@ python scripts/run_subset_eval.py --method slh --dataset kontext_bench --tag pla
 
 | 文件 | 职责 |
 | :--- | :--- |
-| [`adapter.py`](adapter.py) | `Adapter` 主入口：统一调度 `seapost_base` / `plan_a` / `plan_b` / `plan_c` / `plan_abc` / `seacache`，管理跨步状态与 `before_sample` 清理。 |
-| [`core.py`](core.py) | `ImageGrid`、`SeaFilter`（均值归一化探针 + DC 峰值归一化谱比）、编辑重心权重 `compute_edit_weights`、三类事后平滑函数及精确重积分 `reintegrate_interval`。 |
-| [`pvr.py`](pvr.py) | `PVRProfile` 序列化、调度器时间权重 $\gamma_t$、贪心 PVR 选点、滑动窗口构建（A2-1）与弹性阈值自动二分标定（A2-2）。 |
-| [`calibrate.py`](calibrate.py) | 方案 A 离线校准 CLI，流式构建 $K^{\text{edit}}$ / $K^{\text{full}}$ 与编辑重心 SEA 距离轨迹。 |
-| [`PLAN.md`](PLAN.md) | 完整方案设计与数学推导文档。 |
-| [`backup_uniform/`](backup_uniform/) | 旧版方案一（早期均匀 K/V 池化）的自包含备份。 |
+| [`adapter.py`](adapter.py) | `Adapter` 主入口：调度 `seapost_base` / `plan_a` / `plan_b` / `plan_ab` / `seacache`，实现 M1 自适应短前缀、M2 对称滑窗与弹性配额、M3/M4/M5 独立开关与 `before_sample` 清理。 |
+| [`core.py`](core.py) | `ImageGrid`、`SeaFilter`、编辑显著图 `compute_edit_salience`、权重融合 `compute_step_gain`、M3 `reintegrate_residual_interval` 与 M4 `apply_tweedie_recalibration`。 |
+| [`pvr.py`](pvr.py) | `PVRProfile`（向后兼容旧版 JSON）、M1 `compute_temporal_weights(..., weight_mode="ode")` 与条件续选 `select_pvr_anchors`、M2 修复版 `calibrate_flex_threshold`、M5 `compute_kriging_gain`。 |
+| [`calibrate.py`](calibrate.py) | 离线标定 CLI：时间均值中心化双核（速度 + 3072-d 残差）与可选 `--probe-tweedie` 物理验证探针。 |
+| [`PLAN.md`](PLAN.md) | 完整 v1 复盘、v2 数学推导与消融设计文档。 |
+| [`backup_uniform/`](backup_uniform/) | 旧版早期均匀 K/V 池化的只读备份。 |

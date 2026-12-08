@@ -1,142 +1,136 @@
-# SLH 研发计划：面向 FLUX.1-Kontext 的事后平滑轨迹缓存（方案 A / B / C）
+# SLH 研发计划（v2 进化版）：面向 FLUX.1-Kontext 的事后平滑轨迹缓存（方案 A v2 / 新方案 B / 联合方案 AB）
 
-> **状态**：规划定稿（待实施）  
-> **所属分支**：`feat/slh`（仅修改 `src/methods/slh/` 与 `configs/methods/slh.yaml`）  
-> **旧方案备份**：早期均匀 K/V 池化实现已备份至 [`backup_uniform/`](backup_uniform/)，不与新方案耦合。  
-> **整体架构**：统一以 **`SeaCache + PoSTCache`** 为共同底座——融合 `SeaCache` 的**频谱演化先验与残差缓存框架**（arXiv:2602.18993）和 `PoSTCache` 的**事后平滑轨迹重积分框架**（arXiv:2610.25664），在其上衍生出三条独立改进方向（**方案 A / B / C**），与复用 `Baseline`、基础拼接基线 `SeaCache + PoSTCache` 构成五条线直接横向比对：
-> - **方案 A（`SeaCache + PoSTCache` + 锚点调度改进）**：编辑重心加权 PVR 骨架 + 免调参编辑重心 SEA 在线自适应落点
-> - **方案 B（`SeaCache + PoSTCache` + 频域平滑改进）**：将 SEA 频谱演化先验直接引入事后平滑回传增益 $\tilde{G}_{k|b}(f)$（零离线标定）
-> - **方案 C（`SeaCache + PoSTCache` + 积分与校准改进）**：$\sigma$-进度三锚点高阶事后插值 + 复用 SeaCache 残差直连的零成本锚点重校准（零离线标定）
-
----
-
-## 一、 转向背景与定位区隔
-
-### 1. 为什么从“早期 K/V AvgPool”转向时间轴事后平滑？
-1. **画质瓶颈**：`FLUX.1-Kontext-dev` 是图像编辑模型（序列为 `[Text, Target, Reference]`），前 10 步承担将原图背景与编辑边界从参考图对齐到目标图的关键职责，早期池化易破坏注意力分布导致画质崩盘。
-2. **加速天花板**：在 `1024×1024` 分辨率下，Attention 仅占单步 FLOPs 约 20%–32%，其余 68%–80% 为与 Query 长度绑死的 MLP 与线性投影；仅缩减 K/V 长度的端到端提速上限极低。
-3. **时间轴加速红利**：减少 DiT 完整前向步数（50 步 $\to$ 13–16 步）能同步省去 100% 的 Attention + MLP + 线性层算力，直接冲击 **2.7×–3.3×** 端到端真实提速。
-
-### 2. 与已有基线及队友方案的明确区隔（零撞车）
-
-| 方法 | 核心范式 | 与本计划（方案 A / B / C）的本质区别 |
-| :--- | :--- | :--- |
-| **SeaCache**（CVPR 2026） | 纯前向在线频域缓存（Forecasting） | 跳过步一旦提交无法修正，且全图平均探针易被图像编辑中 80%–90% 静止背景稀释。 |
-| **PoSTCache**（arXiv:2610.25664） | 离线静态 PVR 锚点 + 步号线性事后平滑 | 面向文生图设计：静态死表、按步号各向同性线性插值、未修正重积分后的锚点状态错配，且未利用参考原图信息。 |
-| **队友 `lzx`（KAMA）** | 纯前向 Flow 斜率外推 + 历史风险盲判 + 前 4 层 MLP 复用 | 属于纯前向预测范式，无频域去噪与事后轨迹重积分，且受限于“最多连跳 2 步 / 每 5 步强刷”的保守护栏。 |
-| **SpotEdit 类方法** | 空间维 Token 裁剪（裁掉背景不进 DiT） | 属于空间剪枝；**本计划从不裁剪任何 Token**，刷新步始终跑全图完整 DiT，保持全局光影与构图一致，仅在时间轴锚点调度中利用编辑重心软权重。 |
+> **状态**：v2 代码已就绪（待 RTX 4090 重新标定与评测）  
+> **所属分支**：`feat/slh`（严格限定修改 `src/methods/slh/` 与 `configs/methods/slh.yaml`）  
+> **旧方案备份**：早期均匀 K/V 池化已归档至 [`backup_uniform/`](backup_uniform/)。  
+> **整体架构**：统一以 **`SeaCache + PoSTCache`** 为共同底座——融合 `SeaCache`（arXiv:2602.18993）的深层残差复用与频域探针框架和 `PoSTCache`（arXiv:2610.25664）的事后平滑重积分与 PVR 锚点框架。基于 v1 实测复盘（ScientistTwo 迭代进化流程），**剪枝掉负改进的旧方案 B（低通频谱衰减）与旧方案 C（三点速度曲率 + `x_embedder` 伪重校准）**，收敛为两条高度正交、各组件可独立消融的主线：
+> - **方案 A v2（`plan_a` · 锚点调度主线 = M1 + M2）**：Kontext 自适应短前缀 + ODE 步长对齐权重（M1） + 保留全局 DC 演化的编辑重心 PVR & 无误触 `strict` / 跨样本均步 `elastic` 调度（M2）。
+> - **新方案 B（`plan_b` · 平滑与一致性主线 = M3 + M4 + M5）**：严格锁死与 `seapost_base` **完全相同的 16 个全图静态 PVR 锚点**，以三个独立可开关的原子机制重构平滑与重积分：
+>   - **M3 (`Res-PoST`)**：3072 维 DiT 残差空间事后插值 + 闭环 AdaLN 重积分
+>   - **M4 (`Tweedie-Recal`)**：基于 Flow-Matching / Tweedie 精确雅可比的零 NFE 锚点速度重校准
+>   - **M5 (`Kriging-Gain`)**：基于离线双区域（前景/背景）误差协方差核的闭式 MMSE 最优平滑增益
+> - **联合旗舰（`plan_ab`）**：方案 A v2（M1 + M2） + 新方案 B（M3 + M4 + M5）。
 
 ---
 
-## 二、 方案 A：`SeaCache + PoSTCache` + 编辑重心自适应锚点调度
+## 一、 v1 实测复盘与 v2 进化动机（为什么剪枝旧 B/C 并重构 A/B）
 
-在 `SeaCache + PoSTCache` 底座上，专门改进**锚点调度层**：同时解决原版 `SeaCache` 全图平均探针被静止背景稀释、人工试阈值麻烦，以及原版 `PoSTCache` 离线静态表无法自适应图像编辑难度的问题。对外核心超参收敛为**单一预算旋钮 `budget_steps`**（如 `16` 慢档 / `13` 快档）。
+### 1. v1 首轮横向实测结果（Kontext-Bench，`budget_steps = 16`）
 
-### A1. 编辑重心加权的离线 PVR 协方差矩阵（$K^{\text{edit}}$）
-离线采集 $N = 10$ 条覆盖“局部小改 + 全局重绘”的 Kontext 完整 50 步校准轨迹（流式累计充分统计量，最终仅存 ~22 KiB 标定文件）：
-- 每条轨迹结束时，由最终编辑图与参考原图潜变量直接得到连续编辑差异软权重图：
-  $$W^{(n)}(h, w) = \text{Normalize}\Big(\|x_0^{(n)}(h, w) - x_{\text{ref}}^{(n)}(h, w)\|_2\Big)$$
-- 计算跨时间步协方差核时，以编辑重心加权替代全图等权平均（$\epsilon > 0$ 为背景保底权重）：
-  $$K_{ij}^{\text{edit}} = \frac{1}{N}\sum_{n=1}^{N} \frac{\sum_{h,w}\big(W^{(n)}_{h,w} + \epsilon\big)\,\langle \delta z_i^{(n)}(h,w),\; \delta z_j^{(n)}(h,w)\rangle}{\sum_{h,w}\big(W^{(n)}_{h,w} + \epsilon\big)}$$
-- 基于 $K^{\text{edit}}$ 与调度器步长权重 $\gamma_t$ 执行贪心后验方差缩减（PVR），得到专门针对编辑区域演化（而非 80%–90% 静止背景）优化的锚点骨架 $A_{\text{base}}$。
+| 方法 | 总耗时 (s) | 加速比 | 峰值显存 (GB) | PSNR ↑ | SSIM ↑ | LPIPS ↓ | CLIP-I ↑ | DINOv2 ↑ | 结论 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `baseline` (50 步) | 66.51 | 1.00× | 33.85 | – | – | – | – | – | 画质真值标尺 |
+| `spotedit (th=0.20)` | 39.61 | 1.68× | 39.69 | 39.32 | 0.9066 | 0.0548 | 0.9831 | 0.9765 | 冻结背景拉高 PSNR，但编辑区劣化且显存 +5.8 GB |
+| `spotedit (spotplus)` | 33.24 | 2.00× | 39.69 | 23.25 | 0.8687 | 0.0983 | 0.9709 | 0.9509 | 高速档画质塌陷 |
+| `seacache_only` (~20–21 步) | 27.48 | 2.42× | 33.92 | 36.11 | 0.9682 | 0.0252 | 0.9937 | 0.9900 | 无长前缀且自适应难易步数，逼近上界 |
+| `seapost_base` (16 步) | 21.53 | 3.09× | 33.88 | **32.45** | 0.9519 | 0.0374 | 0.9912 | 0.9818 | 静态全图 PVR 强基线 |
+| `plan_a` v1 (16 步) | 21.65 | 3.07× | 33.92 | 32.08 (-0.37) | **0.9598** (+0.0079) | **0.0320** (-14.4%) | **0.9923** | **0.9840** | **唯一正改进**（感知/结构大涨，仅 PSNR 微降） |
+| ~~`plan_b` v1 (16 步)~~ | 21.54 | 3.09× | 33.88 | 32.09 (-0.36) | 0.9508 (-0.0011) | 0.0391 (+0.0017) | 0.9922 | 0.9811 | **已剪枝**：低通门控 $\tilde{G}_{k\mid b}<1$ 误砍高频纠偏 |
+| ~~`plan_c` v1 (16 步)~~ | 21.55 | 3.09× | 33.88 | 32.23 (-0.22) | 0.9516 (-0.0003) | 0.0382 (+0.0008) | 0.9916 | 0.9826 | **已剪枝**：曲率双算/前缀噪声放大 + 伪雅可比错配 |
 
-### A2. 免人工调参的在线编辑重心自适应调度（两条候选路径，消融择优）
-在任意完整刷新步 $a$，利用 Flow Matching 一步零成本预测干净图 $\hat{x}_0 = x_a - \sigma_a \bar{u}_a$，实时构造在线软权重图 $W(h,w) \propto \|\hat{x}_0(h,w) - x_{\text{ref}}(h,w)\|_2$，并计算归一化编辑重心加权 SEA 相对距离（消除背景稀释，且量纲与编辑面积无关）：
-$$\tilde{\Delta}_t^{\text{edit}} = \frac{\sum_{h,w} (W_{h,w} + \epsilon)\, |\mathcal{P}_t(I_t)_{h,w} - \mathcal{P}_{t-1}(I_{t-1})_{h,w}|}{\sum_{h,w} (W_{h,w} + \epsilon)\, |\mathcal{P}_{t-1}(I_{t-1})_{h,w}|}$$
-结合骨架 $A_{\text{base}}$ 提供两种**零人工试参**机制：
-- **路径 A2-1（PVR 骨架 + 局部滑动窗口，完全无阈值 $\delta$）**：PVR 给出全部 `budget_steps` 个基准锚点；在线推理严格锁死总步数为 `budget_steps`，允许每个中间锚点在其局部窗口 $[s-r, s+r]$ 内依据 $\tilde{\Delta}_t^{\text{edit}}$ 的局部峰值/突变动态提前落锚（最晚在 $s+r$ 保底落锚）。
-- **路径 A2-2（PVR 骨架 + 离线自动二分标定弹性补点）**：将预算拆为固定骨架 `budget_base` + 弹性名额 `budget_flex`；离线在 10 条校准轨迹上同步记录 $\tilde{\Delta}_t^{\text{edit}}$，用 0.1 秒二分查找自动解出平均总步数等于 `budget_steps` 的精确阈值 $\delta^\star$。简单图自动省去弹性步提速，困难全局编辑图自动触发补锚保画质。
-
----
-
-## 三、 方案 B：`SeaCache + PoSTCache` + 频谱演化门控事后平滑
-
-在 `SeaCache`（在线频域选锚 + 残差缓存）与 `PoSTCache`（事后平滑重积分）的共同底座上，**让 `SeaCache` 的频谱演化先验进一步接管事后平滑的残差回传过程**（零离线标定，纯在线即插即用）。
-
-### 1. 问题与物理直觉
-原版 PoSTCache（Eq. 8 & Appendix C.9）在将未来锚点残差 $r_b = \bar{u}_b - \tilde{u}_b$ 往回传播给较早的跳过步 $k$ 时，使用**全频段各向同性的标量权重** $w_{k|a,b} I$。但在谱演化过程中：
-- 锚点步 $b$（较晚、噪声小）已开始生成高频精细纹理与边缘；
-- 跳过步 $k$（较早、噪声大）此时应主要演化低中频结构；
-- 若按标量将 $r_b$ 全频段倒灌回 $k$ 步，容易把 $b$ 步才浮现的高频局部抖动过早注入 $k$ 步，引入早熟伪影。
-
-### 2. 数学设计（直流峰值归一化 + 跨步谱比，杜绝低频过冲）
-注意 [`core.py`](core.py) 中原 `SeaFilter` 使用均值归一化（低频增益 $>1$），适合算相对距离，但直接用于平滑回传会导致低频过冲。方案 B 改用**直流峰值归一化**的维纳通带响应：
-$$\tilde{G}_t(f) = \frac{G_t(f)}{G_t(0)} = \frac{a_t^2}{a_t^2 + b_t^2 |f|^\beta} \in [0, 1]$$
-定义从未来锚点 $b$ 回传到较早步 $k$ 的**跨步频谱传递比（Spectral Transfer Ratio）**：
-$$\tilde{G}_{k|b}(f) = \min\!\left(1,\; \frac{\tilde{G}_k(f)}{\tilde{G}_b(f)}\right) \in [0, 1]$$
-- 低频段（$f \to 0$）：$\tilde{G}_{k|b}(f) = 1$，完整保留低频结构纠偏、绝不过冲；
-- 高频段（$|f|$ 较大）：当 $k$ 远早于 $b$ 时 $\tilde{G}_{k|b}(f) < 1$，自动抑制尚未形成的高频倒灌；随着 $k \to b$ 平滑趋近于 $1$。
-
-最终频域门控平滑更新（可消融强度 $\lambda \in [0, 1]$，$\lambda = 0$ 退化为各向同性平滑）：
-$$\hat{u}_k = \tilde{u}_k + w_{k|a,b} \cdot \text{iFFT}\!\Big(\big[(1 - \lambda) + \lambda\,\tilde{G}_{k|b}(f)\big] \odot \text{FFT}(\bar{u}_b - \tilde{u}_b)\Big)$$
-直接复用 [`core.py`](core.py) 的 `rfft2` / `irfft2`，单次锚点开销 $< 0.5\text{ ms}$，零额外显存、零离线标定依赖。
+### 2. 四条硬归因结论（直接驱动 v2 设计）
+1. **前期预算被双重锁死（16 步落后 21 步 `3.66 dB` 的头号根因）**：原版 PoSTCache 面向无条件 T2I，默认 `dense_prefix = 7`（吞掉 `44%` 预算）且用逆步长权重 $\gamma_k \propto \delta_k^{-0.5}$ 继续把剩余 8 个锚点拉向细步长早期，导致决定最终像素 PSNR 的中后期（步 25..48）平均连跳 5–7 步。而 `FLUX.1-Kontext` 从第 0 步就有完整参考图 $x_{\text{ref}}$，构图与背景在前 3–5 步即可收敛。
+2. **`plan_a` v1 掉 `-0.37 dB` PSNR 的三大直接原因**：
+   - `edit_bg_floor = 0.15` 过低，且旧版 `calibrate.py` 减去了单图空间均值，抹掉了全局色调/光照 DC 演化；
+   - `sliding` 窗口中的 `is_post_peak = (step_dist < window_dists[-2])` 极易因微小抖动提前触发，造成后端超长跳步空洞；
+   - 每图死锁 16 步（旧 `flex` 模式把上限锁在 `budget` 导致难图无法从简单图借步）。
+3. **旧 `plan_b` / `plan_c` 的本质教训**：
+   - 缓存误差 $r_b$ 集中在高频编辑边界而非 $1/f^2$ 自然图像信号，强行低通衰减只会造成欠修正；
+   - 用 `x_embedder(\hat{x}_b) + residual_b` 重校准锚点 $b$ 缺乏 Flow Matching 真实的 $1/\sigma_b$ 雅可比物理尺度；而在输出速度空间直接做开环线性平滑又忽略了步 $k$ 精确的非线性 `norm_out(·, temb_k)` 调制。
+4. **轻量算力红利**：v1 测速表明轻量张量/头尾层/矩阵运算总开销仅 `0.01–0.12 s`（`< 0.6%`），因此 v2 全部机制均可严格维持 **`~3.07×–3.09×` 加速比与 `~33.9 GB` 峰值显存**。
 
 ---
 
-## 四、 方案 C：`SeaCache + PoSTCache` + 高阶 $\sigma$-进度插值与残差免费重校准
+## 二、 方案 A v2（`plan_a` · 主线一：锚点调度进化 = M1 + M2）
 
-在 `SeaCache`（在线频域选锚 + 残差缓存）与 `PoSTCache`（事后平滑重积分）的共同底座上，**不依赖离线标定，纯靠数值积分升级与复用 SeaCache 已有的残差直连通道提升轨迹精度（零额外 DiT 算力）**：
+目标：在保住 `plan_a` v1 已验证的 `SSIM / LPIPS / DINOv2` 涨幅的同时，全面收复并大幅超越 `seapost_base` 的 `PSNR`。
 
-### C1. $\sigma$-进度平滑与高阶（二次 / 保单调 Hermite）事后插值
-1. **$\sigma$-进度对齐（一阶修正）**：`FLUX.1-Kontext` 的 17 种分辨率桶具有不同的动态偏移 $\mu(L)$，噪声表 $\{\sigma_k\}$ 高度非均匀。将原版按步号的线性进度 $\frac{k-a}{b-a}$ 替换为精确连续 Flow Matching ODE 的噪声进度：
-   $$s_k = \frac{\sigma_k - \sigma_a}{\sigma_b - \sigma_a} \in [0, 1]$$
-   当默认提案为直接复用 $\bar{u}_a$ 时，线性平滑严格对应非均匀网格上的**二阶梯形积分**。
-2. **三点高阶事后插值（二次牛顿 / 阻尼 Hermite 样条）**：原版在区间 $[a, b]$ 内仅利用两端点 $(\sigma_a, \bar{u}_a)$ 与 $(\sigma_b, \bar{u}_b)$ 做线性插值，忽略了速度场的曲率。引入上一个锚点 $(\sigma_{a_{\text{prev}}}, \bar{u}_{a_{\text{prev}}})$，构成三锚点信息：
-   - 计算前段斜率 $v_{\text{prev}} = \frac{\bar{u}_a - \bar{u}_{a_{\text{prev}}}}{\sigma_a - \sigma_{a_{\text{prev}}}}$ 与当前割线斜率 $v_{\text{curr}} = \frac{\bar{u}_b - \bar{u}_a}{\sigma_b - \sigma_a}$；
-   - 在区间 $[a, b]$ 内，沿 $\sigma$-轴构造带曲率项的二次（或保单调/阻尼 Hermite）事后插值速度场：
-     $$\hat{u}_k = (1 - s_k)\,\bar{u}_a + s_k\,\bar{u}_b + \kappa\, s_k(1 - s_k)\,(\sigma_b - \sigma_a)\,(v_{\text{prev}} - v_{\text{curr}})$$
-     （其中 $\kappa \in [0, 1]$ 为阻尼曲率系数：$\kappa = 0$ 退化为 $\sigma$-进度线性梯形积分；$\kappa = \frac{\sigma_b - \sigma_a}{\sigma_b - \sigma_{a_{\text{prev}}}}$ 时精确等价于过三点 $(a_{\text{prev}}, a, b)$ 的二次拉格朗日插值；可对曲率修正项做逐像素保单调裁剪以防长区间过冲）。
-   - 将区间 $[a, b]$ 的数值积分精度从二阶梯形提升至**三阶 Simpson / 二次样条级精度**，再通过原 `FlowMatchEulerDiscreteScheduler` 廉价重积分出 $\hat{x}_b$。
+### M1. Kontext 自适应短前缀 + ODE 步长对齐时间权重
+1. **自适应参考图收敛前缀（`plan_a_min_prefix = 3` .. `plan_a_max_prefix = 5`）**：
+   - 在每步完整刷新后，通过 Flow Matching 一步干净图估计 $\hat{x}_0 = x_t - \sigma_t \bar{u}_t$ 计算归一化编辑显著图 $S_t(h, w) \in [0, 1]$。
+   - 前 `min_prefix = 3` 步强制全算；在步 3..4 之间监测相邻两步编辑显著图的相对 L1 变化率：
+     $$\Delta S_t = \frac{\|S_t - S_{t-1}\|_1}{\|S_{t-1}\|_1 + \epsilon}$$
+     一旦 $\Delta S_t \le \tau_{\text{prefix}}$（默认 `0.08`，说明背景与编辑区域定位已稳定）或达到 `max_prefix = 5`，立即结束前缀阶段，将已执行的步 `[0 .. p-1]` 作为 `already_selected` 传入条件贪心 PVR，把省出的 **2–4 个满血 DiT 步**直接释放到中后期区间！
+2. **ODE 积分一致的时间权重 $\gamma_k^{\text{ODE}}$**：
+   - 在 Flow Matching ODE $x_{k+1} = x_k + (\sigma_{k+1} - \sigma_k) u_k$ 中，单步速度误差对潜变量的直接积分贡献正比于 $\delta_k = |\sigma_{k+1} - \sigma_k|$。
+   - 将原版逆步长权重 $\delta_k^{-0.5}$ 修正为温和的正向 ODE 权重（默认 `ode_weight_mode = "ode"`, `p = 0.25`，归一并截断至 `[0.5, 2.0]`）：
+     $$\tilde{\gamma}_k^{\text{ODE}} = \left(\frac{\delta_k + \epsilon}{\text{median}_j \delta_j}\right)^p$$
+     彻底消除步 25..48 的大步长饥饿空洞。
 
-### C2. 残差空间零 DiT 成本锚点状态重校准
-PoSTCache 附录 C.6（Table 19）指出：锚点预测 $\bar{u}_b = f_\theta(\tilde{x}_b, \tau_b)$ 是在重积分前的漂移状态 $\tilde{x}_b$ 上算出的，直接用于重积分后的修正状态 $\hat{x}_b$ 会造成状态-预测错配。
-
-利用 FLUX 外层残差直连分支（复用 [`adapter.py`](adapter.py) 现有的 `x_embedder` 与 `norm_out` Hook 捕获的 `residual_b`）：
-1. 重积分得到修正状态 $\hat{x}_b$ 后，保持 57 层 DiT 算出的 `residual_b` 不变；
-2. 仅用修正状态 $\hat{x}_b$ 重跑极轻量的头尾投影层（直接调用现成的 `_embed` 与 `_reuse`，耗时 $< 0.1\text{ ms}$，**0 次 DiT Block 计算**）：
-   $$\hat{u}_b^{\text{recal}} = \text{proj\_out}\Big(\text{norm\_out}\big(\text{x\_embedder}(\hat{x}_b) + \text{residual}_b,\; \text{temb}_b\big)\Big)$$
-3. 用 $\hat{u}_b^{\text{recal}}$ 推进下一步 $\hat{x}_{b+1} = \mathcal{S}_b(\hat{x}_b, \hat{u}_b^{\text{recal}}, \tau_b)$，零额外 NFE 缓解锚点状态错配。
+### M2. 保留全局 DC 演化的双核标定 + `strict` / `elastic` 双模式在线调度
+1. **按时间均值中心化的跨步协方差核（修复 DC 盲区，兼顾背景 PSNR）**：
+   - 在 [`calibrate.py`](calibrate.py) 中，以每个空间 Token 与通道的**时间均值**作中心化（替代旧版空间均值中心化）：
+     $$\delta z_t(s, c) = z_t(s, c) - \frac{1}{T}\sum_{\tau=0}^{T-1} z_\tau(s, c), \qquad K_{ij} = \frac{1}{NC}\sum_{n=1}^N \sum_s \tilde{w}_s^{(n)} \langle \delta z_i^{(n)}(s),\, \delta z_j^{(n)}(s) \rangle$$
+   - 既完整保留全图色调/光照等 DC 速度演化、天然兼容 17 种多长宽比分辨率桶，又将默认 `edit_bg_floor` 由 `0.15` 提升至 `0.30` 防止背景 PSNR 受损；同步流式记录速度核（`K_edit / K_bg / K_full`）与 3072 维深层残差核（`K_res_edit / K_res_bg / K_res_full`），总大小仅 ~55 KiB。
+2. **两种严格可控的在线调度模式（通过 `plan_a_mode` 一键切换）**：
+   - **`plan_a_mode = "strict"`（单图严格锁死 `budget_steps = 16`）**：
+     删除易误触的 `is_post_peak`，改用对称三段式滑窗规则（窗口 `[lo, center, hi]`）：
+     - `step < center`：仅在编辑重心 SEA 距离持续上升且发生真实突增（`step_dist >= surge_ratio * baseline`）时提前落锚；
+     - `step == center`：正常区间直接在 PVR 最优中心 `center` 落锚，仅当区间明显平静（`step_dist < quiet_ratio * baseline`）才向后延迟；
+     - `step > center`：一旦活跃恢复（`step_dist >= baseline`）或到达 `hi` 立即落锚。
+   - **`plan_a_mode = "elastic"`（全集均值严格锁死 `budget_steps = 16.0`）**：
+     修复旧版 `flex` 上限锁死在 `budget` 的 Bug：将骨架预算设为 `budget - flex_reserve`（默认 `16 - 4 = 12`），允许单图最多触发 `max_flex_steps = 8` 次弹性补点（单图步数区间 `[12, 20]`），并用 10 条校准轨迹二分自动解出精确阈值 $\delta^\star$ 使全集平均步数严格等于 `16.0`——简单局部编辑省出步数借给困难全局/风格重绘样本。
+   - **`plan_a_mode = "static_pvr"`**：纯 M1 短前缀 + ODE 权重 + `K_edit` 静态选点（用于独立消融 M1 vs M2）。
 
 ---
 
-## 五、 代码架构与文件规划（严格隔离在 `slh/` 内）
+## 三、 新方案 B（`plan_b` · 主线二：事后平滑与一致性重构 = M3 + M4 + M5）
 
-遵循 [`docs/COLLABORATION.md`](../../../docs/COLLABORATION.md) 与 [`docs/DESIGN.md`](../../../docs/DESIGN.md)，所有新增与修改限定于：
+新方案 B 与 `seapost_base` 使用**逐像素、逐步骤完全一致的 16 个静态全图 PVR 锚点**，所有净增益 100% 来自事后平滑与状态一致性重构；三个原子组件各自配有独立布尔开关（`use_residual_smooth` / `use_tweedie_recal` / `use_kriging_gain`），支持单因素严格消融。
+
+### M3. `Res-PoST`：3072 维 DiT 残差空间事后平滑与闭环 AdaLN 重积分
+- **核心洞察**：`SeaCache` 前向跳过步本质上是在 3072 维 DiT 外层残差空间复用 $\mathbf{R}_a$，再经步 $k$ 的非线性 `norm_out(·, temb_k)` 与 `proj_out` 输出速度。在锚点 $b$ 全算结束后，我们免费同时拥有两端点的深层残差 $\mathbf{R}_a$ 与 $\mathbf{R}_b$。
+- **数学形式**：对跳过区间 $k \in (a, b)$，从 $\hat{x}_{a+1} = x_{a+1}$ 出发顺序执行闭环重积分：
+  $$\hat{\mathbf{R}}_k = (1 - w_{k|a,b})\,\mathbf{R}_a + w_{k|a,b}\,\mathbf{R}_b$$
+  $$\hat{u}_k = \text{proj\_out}\Big(\text{norm\_out}\big(\text{x\_embedder}(\hat{x}_k) + \hat{\mathbf{R}}_k,\; \text{temb}_k\big)\Big), \qquad \hat{x}_{k+1} = \mathcal{S}_k(\hat{x}_k, \hat{u}_k, \tau_k)$$
+- **优势**：① 消除把步 $b$ 的 `temb_b` 调制混入步 $k$ 的 AdaLN 错配；② 每步修正态 $\hat{x}_k$ 闭环反馈给下一步 `x_embedder`；③ 零额外 DiT Block，不再缓存区间内所有 `u_tilde_k`，单区间耗时 `< 0.5 ms`。
+
+### M4. `Tweedie-Recal`：Flow-Matching / Tweedie 一阶雅可比零成本锚点重校准
+- **核心推导**：在 Flow Matching 中 $x_\sigma = (1-\sigma)x_0 + \sigma\epsilon$，速度满足 $u_\theta(x_\sigma, \sigma) = \frac{x_\sigma - \mathbb{E}[x_0 \mid x_\sigma]}{\sigma}$。由 Tweedie 二阶恒等式得精确状态雅可比：
+  $$\frac{\partial u_\theta(x_\sigma, \sigma)}{\partial x_\sigma} = \frac{1}{\sigma}\left(I - \frac{1-\sigma}{\sigma^2}\operatorname{Cov}(x_0 \mid x_\sigma)\right)$$
+  当跳过区间产生漂移 $\delta x_b = \tilde{x}_b - x_b^\star$ 时，在漂移态上算出的 $\bar{u}_b = f_\theta(\tilde{x}_b, \sigma_b)$ 已经内置了 $+\frac{1-\beta}{\sigma_b}\delta x_b$ 的纠偏项；事后重积分将状态拉回 $\hat{x}_b$（$\Delta x_b = \hat{x}_b - \tilde{x}_b \approx -\delta x_b$）后，若直接沿用陈旧 $\bar{u}_b$ 会产生**过度反向矫正**——尤其在未编辑背景区（$x_0$ 钉死在 $x_{\text{ref}}$，$\operatorname{Cov}(x_0\mid x_\sigma, x_{\text{ref}})\approx 0$）最显著。
+- **零 NFE 修正公式（纯 GPU 无同步保护）**：
+  $$\alpha(h, w) = \big(1 - S(h, w)\big)\,\alpha_{\text{bg}} + S(h, w)\,\alpha_{\text{edit}}, \qquad \Delta u_b = \frac{\alpha(h, w)}{\max(\sigma_b, \sigma_{\min})}\,(\hat{x}_b - \tilde{x}_b)$$
+  $$\hat{u}_b^{\text{recal}} = \bar{u}_b + \min\!\left(1,\; \frac{\rho_{\max}\,\|\bar{u}_b\|_2}{\|\Delta u_b\|_2}\right)\Delta u_b$$
+  默认 $\alpha_{\text{bg}} = 0.50,\; \alpha_{\text{edit}} = 0.15,\; \sigma_{\min} = 0.15,\; \rho_{\max} = 0.25$；同时在 [`calibrate.py`](calibrate.py) 内置 `--probe-tweedie` 2 图诊断工具，可直接实测背景与编辑区的真实余弦对齐度与最小二乘最优 $\alpha^\star$。
+
+### M5. `Kriging-Gain`：基于离线双区域误差协方差核的闭式 MMSE 平滑增益
+- **核心洞察**：原版 PoSTCache 估算协方差核 $K$ 用于 PVR 选点，却在平滑阶段扔掉 $K$ 退回拍脑袋步号线性权重 $(k-a)/(b-a)$。
+- **代数精确的闭式增益**：对任意区间 $(a, b)$ 内的跳过步 $k$，最小化 $\mathbb{E}\|(z_k - z_a) - g (z_b - z_a)\|_2^2$ 的精确经验 MMSE 最优标量增益完全由 $T\times T$ 协方差核 $K$ 闭式决定（且对任意时间常量中心化严格不变）：
+  $$g^\star_{k|a,b}(K) = \text{clip}\!\left(\frac{K_{kb} - K_{ka} - K_{ab} + K_{aa}}{K_{bb} - 2K_{ab} + K_{aa}},\; 0,\; 1\right)$$
+- **空间双区域自适应融合**：
+  - M3 开启时自动使用 3072 维残差核 $(K^{\text{res,edit}}, K^{\text{res,bg}})$；M3 关闭时使用速度核 $(K^{\text{edit}}, K^{\text{bg}})$；
+  - 在线按归一化编辑显著图 $S(h, w) \in [0, 1]$ 逐 Token 平滑混合：
+    $$w_{k|a,b}(h, w) = S(h, w)\,g^\star_{k|a,b}(K^{\text{edit}}) + \big(1 - S(h, w)\big)\,g^\star_{k|a,b}(K^{\text{bg}})$$
+  - 在线开销 `< 0.02 ms`，彻底统一 PVR 选点与事后平滑的统计底座。
+
+---
+
+## 四、 文件结构与工程红线（严格隔离在 `slh/` 内）
 
 ```text
-configs/methods/slh.yaml          # 统一配置：budget_steps 与方案切换开关（seapost_base / plan_a / plan_b / plan_c）
+configs/methods/slh.yaml          # 统一配置：seapost_base / plan_a / plan_b / plan_ab / seacache 与 M1-M5 独立开关
 src/methods/slh/
 ├── __init__.py                   # 导出 Adapter
-├── PLAN.md                       # 本规划文档
-├── README.md                     # 更新为新方案的使用与运行说明
-├── adapter.py                    # 主适配器：统一支持基础拼接基线与方案 A / B / C 切换
-├── core.py                       # SeaFilter（含均值/峰值双模式）、编辑权重 W、高阶 σ 插值与重积分
-├── pvr.py                        # 跨步协方差 K / K_edit 构建、PVR 贪心选点与自动阈值二分标定
-├── calibrate.py                  # 一次性离线校准工具（采样 10 条轨迹，输出 ~22 KiB 标定 JSON）
-├── profiles/                     # 离线标定生成的轻量 JSON（~22 KiB，可随分支提交）
-└── backup_uniform/               # 旧方案一完整自包含备份（保持只读）
+├── PLAN.md                       # 本规划文档（v2 进化版）
+├── README.md                     # 标定、五线主对比与 M1-M5 单因素消融运行命令
+├── adapter.py                    # 主适配器：支持方案 A v2、新方案 B、联合方案 AB 与独立消融
+├── core.py                       # SeaFilter、编辑显著图 S(h,w)、M3 Res-PoST 闭环重积分、M4 Tweedie-Recal
+├── pvr.py                        # 扩展 PVRProfile、M1 ODE 权重与条件续选 PVR、M2 修复版弹性定标、M5 闭式 Kriging 增益
+├── calibrate.py                  # 一次性离线标定（时间均值中心化双核 + 3072-d 残差核 + 可选 --probe-tweedie 探针）
+├── profiles/                     # 离线标定生成的轻量 JSON（~55 KiB）
+└── backup_uniform/               # 旧版均匀 K/V 池化备份（只读）
 ```
-
-> **工程红线**：
-> - 严禁修改 `configs/baseline.yaml`、`src/engine/*`、`benchmarks/*`、`src/eval/*`、`scripts/*`；
-> - `before_sample` 必须彻底清空上一张图的锚点状态（$x_a$、$\bar{u}_{a_{\text{prev}}}$、$\bar{u}_a$）、暂定提案、残差缓存与编辑权重图；
-> - 关闭 `torch.compile`，遵循团队公平测速规范。
 
 ---
 
-## 六、 实验对比设计（五条线横向比对）
+## 五、 实验验证与消融路线
 
-无需复杂排列组合消融，在相同预算下（如 `budget_steps = 16` / `13`，对应约 **2.7×–3.3×** 加速），于 `kontext_bench` 与 `pie_bench_pp`（`smoketest 10` $\to$ `subset 100` $\to$ `full`）直接对以下 **5 条线** 做横向比对：
-
-| 对比线 | 配置说明 | 说明 |
-| :--- | :--- | :--- |
-| **1. Baseline** | 50 步原版 `FLUX.1-Kontext` | 直接复用团队已跑好的基准结果作为画质参考真值与 `1.00×` 速度标尺 |
-| **2. SeaCache + PoSTCache** | 基础拼接基线（原版全图 PVR `K_full` + SeaCache 残差提案 + 原版步号线性事后平滑） | 严格锁死 `budget_steps`，无任何额外改进的强基线，直接检验方案 A / B / C 各自净增益 |
-| **3. 方案 A** | **`SeaCache + PoSTCache`** + 编辑重心 PVR `K_edit` 骨架 & 免调参编辑重心在线滑动落点 | 聚焦**锚点调度**改进（严格同预算 `budget_steps`） |
-| **4. 方案 B** | **`SeaCache + PoSTCache`** + 频谱演化门控事后平滑 $\tilde{G}_{k \mid b}(f)$ | 与 Line 2 **锚点完全一致**，聚焦**频域回传**改进 |
-| **5. 方案 C** | **`SeaCache + PoSTCache`** + $\sigma$-进度高阶插值 & 残差空间免费重校准 | 与 Line 2 **锚点完全一致**，聚焦**积分精度与锚点一致性**改进 |
-
-### 实施步骤
-1. **离线校准（一次性）**：在 `kontext_bench` 上用 `calibrate.py` 采集 10 条完整轨迹，生成 `K` 与 `K_edit` 标定文件（~22 KiB）。
-2. **快速筛选（`smoketest 10`）**：在统一预算下跑通 `SeaCache + PoSTCache` 与 `方案 A / B / C`，复用已有 `Baseline` 评测画质（`PSNR / SSIM / LPIPS / CLIP / DINOv2`）与速度（`Latency / Speedup / Peak VRAM`）。
-3. **正式评测与出图（`subset 100` / `full`）**：输出五条线汇总对比表，在多档预算（如 `12 / 14 / 16 / 20` 步）下绘制质量-延迟帕累托曲线，并用 `scripts/make_grid.py` 生成典型局部小改与全局重绘样本的定性对比拼图。
+1. **重新一次性离线标定（~5 分钟）**：运行 `calibrate.py` 生成包含时间均值中心化 `K_edit / K_bg / K_full` 与 3072-d 残差核 `K_res_*` 的新 `kontext_pvr.json`（可选先用 2 张图跑 `--probe-tweedie` 核验 M4 的真实 $\alpha^\star_{\text{bg}} / \alpha^\star_{\text{edit}}$）。
+2. **主线一（方案 A v2）验证**：对比 `seapost_base` vs `plan_a (static_pvr)`（纯 M1）vs `plan_a (strict)`（M1+M2 单图 16 步）vs `plan_a (elastic)`（M1+M2 全集均 16 步）。
+3. **主线二（新方案 B）单因素消融（严格同 16 锚点对齐 `seapost_base`）**：
+   - `plan_b` 仅开 M3 (`Res-PoST`)；
+   - `plan_b` 仅开 M4 (`Tweedie-Recal`)；
+   - `plan_b` 仅开 M5 (`Kriging-Gain`)；
+   - `plan_b` 全开 M3 + M4 + M5。
+4. **旗舰合体（`plan_ab`）与多预算帕累托评测**：只保留单因素验证确认正改进的组件组合 `plan_ab`，在 `budget_steps = 12 / 14 / 16 / 20` 上跑 `kontext_bench`（`subset 100` / `full`）与 `pie_bench_pp`（核查 `BG-PSNR / BG-SSIM / BG-LPIPS` 与 `CLIP-T / D-CLIP / AspAcc-CLIP`）。

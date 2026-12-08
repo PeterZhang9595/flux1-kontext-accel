@@ -4,40 +4,46 @@ experiment_name: "slh_seapost"
 method:
   name: "slh"
   params:
-    # Variant selector for the 5-line benchmark (all PoSTCache lines strictly lock `budget_steps` via PVR):
-    #   seapost_base : Line 2 — standard full-image PVR + SeaCache residual reuse + step-index linear smoothing
-    #   plan_a       : Line 3 — Scheme A (Edit-Salience PVR K_edit + online edit-salience sliding/flex anchors)
-    #   plan_b       : Line 4 — Scheme B (same PVR anchors as Line 2 + spectral-gated smoothing G_tilde_{k|b})
-    #   plan_c       : Line 5 — Scheme C (same PVR anchors as Line 2 + sigma-progress 3-anchor high-order smoothing + free residual recalibration)
-    #   plan_abc     : Optional combined Schemes A + B + C
-    #   seacache     : Pure forward online threshold SeaCache (no smoothing)
+    # Variant selector for the benchmark (locked on budget_steps=16 by default):
+    #   seapost_base : Line 2 — original full-image static PVR (K_full, prefix=7, inverse weights) + velocity linear smoothing
+    #   plan_a       : Line 3 — Evolved Plan A (M1: adaptive short prefix + ODE weights; M2: strict / elastic edit-salience PVR)
+    #   plan_b       : Line 4 — New Plan B (same static PVR anchors as Line 2 + toggleable M3 Res-PoST / M4 Tweedie-Recal / M5 Kriging-Gain)
+    #   plan_ab      : Line 5 — Flagship combination (Evolved Plan A + New Plan B)
+    #   seacache     : Pure forward online threshold SeaCache (no postdictive smoothing)
     variant: "seapost_base"
 
-    # Exact step budget enforced via PVR across seapost_base / plan_a / plan_b / plan_c / plan_abc
+    # Shared PVR budget & SeaCache probe settings
     budget_steps: 16
-    dense_prefix: null
+    dense_prefix: null              # null -> 7 for seapost_base/plan_b; adaptive [min_prefix..max_prefix] for plan_a/plan_ab
     profile_path: "src/methods/slh/profiles/kontext_pvr.json"
-    temporal_power: 0.5
+    temporal_power: 0.5             # Original PoSTCache inverse-spacing power (used by seapost_base & plan_b)
     power_exp: 2.0
+    threshold: 0.45                 # Used only when variant="seacache" or elastic fallback without profile
 
-    # Scheme A online adaptive anchor settings (Edit-Salience PVR + sliding/flex)
-    plan_a_mode: "sliding"          # sliding (A2-1, zero threshold) | flex (A2-2, auto-calibrated) | static_pvr
+    # Evolved Plan A (Mainline 1: M1 + M2)
+    plan_a_mode: "strict"           # strict (exact budget_steps/image) | elastic (dataset-mean budget_steps) | static_pvr
     use_edit_kernel: true
-    edit_bg_floor: 0.15
+    edit_bg_floor: 0.30             # Balanced background floor (raised from 0.15 to protect background PSNR)
+    plan_a_min_prefix: 3            # M1 adaptive prefix minimum (Kontext anchors layout rapidly via x_ref)
+    plan_a_max_prefix: 5            # M1 adaptive prefix maximum (frees 2-4 full steps to mid/late ODE steps)
+    prefix_converge_tol: 0.08       # Relative L1 stability threshold on edit salience S(h,w) to exit prefix early
+    ode_weight_mode: "ode"          # ode (gamma ~ delta_sigma^p) | uniform | inverse
+    ode_weight_power: 0.25          # Gentle ODE weighting (avoids starving steps 5..25 while densifying 25..49)
     slide_radius: 2
-    surge_ratio: 1.25
-    flex_steps: 3
+    surge_ratio: 1.25               # Early-trigger ratio before window center (no noisy is_post_peak hair-trigger)
+    quiet_ratio: 0.85               # Delay past center only when interval is genuinely quiet
+    flex_reserve: 4                 # M2 elastic: base skeleton = budget - 4 (=12), elastic quota up to 2*4 (=8 -> [12..20], mean=16.0)
+    max_flex_steps: 8
 
-    # Fixed threshold (only used when variant="seacache" or flex without calibration profile)
-    threshold: 0.45
-
-    # Scheme B (Spectral-evolution-gated postdictive smoothing)
-    spectral_lambda: 1.0
-
-    # Scheme C (Sigma-progress 3-anchor high-order smoothing + free residual recalibration)
-    curvature_damping: 0.5
-    clamp_ratio: 0.5
-    recalibrate_anchor: true
+    # New Plan B (Mainline 2: M3 + M4 + M5, independently toggleable for single-factor ablation)
+    use_residual_smooth: true       # M3 (Res-PoST): 3072-d DiT residual-space interpolation + closed-loop AdaLN reintegration
+    residual_use_sigma_progress: true
+    use_tweedie_recal: true         # M4 (Tweedie-Recal): zero-NFE Flow-Matching Jacobian anchor velocity recalibration
+    tweedie_alpha_bg: 0.50          # Stronger correction on background tokens (x_0 pinned to x_ref)
+    tweedie_alpha_edit: 0.15        # Conservative correction on edited foreground tokens
+    tweedie_sigma_min: 0.15         # Floor on sigma_b to prevent late-step 1/sigma noise amplification
+    tweedie_max_ratio: 0.25         # GPU-only relative L2 norm guard ||delta_u|| <= 0.25 * ||u_bar_b||
+    use_kriging_gain: true          # M5 (Kriging-Gain): dual-region MMSE smoothing gains from calibrated covariance kernels
 
     # Optional per_sample_perf.jsonl from the same dataset/split to lock identical refresh steps
     replay_log: null
