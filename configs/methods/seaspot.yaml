@@ -1,0 +1,57 @@
+# ==============================================================================
+# SeaSpot (Route A Fusion: SLH plan_ab + SpotEdit+ Cond-Only Condition KV Reuse)
+# Inherits all locked benchmark defaults from ../baseline.yaml.
+# Completely decoupled from src/methods/spotedit/ and src/methods/slh/.
+# ==============================================================================
+_base_: "../baseline.yaml"
+experiment_name: "seaspot_plan_ab_cond"
+
+method:
+  name: "seaspot"
+  params:
+    # Temporal trajectory variant (default: flagship plan_ab = M1+M2 + M3+M4+M5)
+    #   seacache | seapost_base | plan_a | plan_b | plan_ab
+    variant: "plan_ab"
+
+    # Shared PVR budget & SeaCache probe settings
+    budget_steps: 16
+    dense_prefix: null              # null -> adaptive [plan_a_min_prefix..plan_a_max_prefix] for plan_a/plan_ab
+    profile_path: "src/methods/slh/profiles/kontext_pvr.json"
+    temporal_power: 0.5
+    power_exp: 2.0
+    threshold: 0.45
+
+    # Evolved Plan A (M1 + M2)
+    plan_a_mode: "strict"           # strict (exact budget_steps/image) | elastic (dataset-mean budget_steps) | static_pvr
+    use_edit_kernel: true
+    edit_bg_floor: 0.30
+    plan_a_min_prefix: 3
+    plan_a_max_prefix: 5
+    prefix_converge_tol: 0.08
+    ode_weight_mode: "ode"
+    ode_weight_power: 0.25
+    slide_radius: 2
+    surge_ratio: 1.25
+    quiet_ratio: 0.85
+    flex_reserve: 4
+    max_flex_steps: 8
+
+    # New Plan B (M3 + M4 + M5)
+    use_residual_smooth: true       # M3 (Res-PoST): 3072-d residual-space closed-loop AdaLN reintegration
+    residual_use_sigma_progress: true
+    use_tweedie_recal: true         # M4 (Tweedie-Recal): zero-NFE Flow-Matching Jacobian anchor recalibration
+    tweedie_alpha_bg: 0.50
+    tweedie_alpha_edit: 0.15
+    tweedie_sigma_min: 0.15
+    tweedie_max_ratio: 0.25
+    use_kriging_gain: true          # M5 (Kriging-Gain): dual-region MMSE smoothing gains
+
+    # Spatial Decoupled Condition-Image KV Reuse (Cond-Only Anchors)
+    enable_cond_kv_reuse: true      # Skip static image_latents QKV+FFN on post-prefix anchors; target tokens stay 100% full
+    max_cond_resets: 1              # Maximum mid-trajectory KV refreshes (0 = zero-reset post-prefix Cond-Only)
+    cond_refresh_sigma_drift: 0.42  # Refresh condition KV once sigma drops by >= 0.42 since last KV cache fill
+    cache_only_at_prefix_tail: true # Populate 57-layer condition KV buffer only at the tail of prefix warmup
+    preslice_rope_broadcast: true   # Precompute full & cond_only RoPE once per sample outside the denoise loop
+
+    # Optional per_sample_perf.jsonl to lock identical refresh steps
+    replay_log: null
