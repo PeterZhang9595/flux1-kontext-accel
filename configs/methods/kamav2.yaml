@@ -1,0 +1,63 @@
+_base_: "../baseline.yaml"
+
+experiment_name: "kama_wc_three"
+
+runtime:
+  generator_device: "cuda"
+
+method:
+  name: "kamav2"
+  params:
+    # wc_two is the two-mode ablation. wc_three enables DENSE/REGION/PREDICT.
+    policy: "wc_three"
+
+    dense_warmup_steps: 3
+    max_predict_steps: 3
+    dense_audit_interval: 8
+    max_extrapolation_span: 4.0
+
+    stable_percentile: 0.30
+    chaotic_percentile: 0.70
+    curvature_epsilon: 1.0e-6
+    chaotic_predictor: "hermite_damped"
+    cas_threshold: 0.6
+    cas_curvature_cap: 10.0
+    cas_epsilon: 1.0e-6
+
+    # REGION uses complete 4x4 target-token tiles and leaves reference rows in.
+    enable_region_refresh: true
+    enable_region_mlp_cache: true
+    hap_window: 0
+    tile_rows: 4
+    tile_cols: 4
+    region_max_fraction: 0.5
+    region_min_fraction: 1.0e-6
+    mlp_cache_blocks: 1
+    region_margin: 0.05
+
+    # Approximate modes stay disabled until CUDA calibration data is supplied.
+    image_error_threshold: 0.05
+    key_block_error_threshold: 0.05
+    key_blocks: []
+    profile_min_samples: 32
+    profile_required: true
+    profile_calibrated: false
+    quality_profile_signature: "inline_wc_three_v1"
+    cost_profile_signature: "inline_wc_three_v1"
+
+    quality_profile:
+      version: "inline_wc_three_v1"
+      device: "cuda"
+      min_samples: 0
+      prediction: {}
+      region: {}
+      buckets: {}
+
+    cost_profile:
+      version: "inline_wc_three_v1"
+      device: "cuda"
+      min_samples: 0
+      buckets: {}
+
+    shadow_eval: true
+    verbose_log: true
