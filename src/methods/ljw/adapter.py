@@ -3,47 +3,79 @@ from __future__ import annotations
 from typing import Any
 
 from src.methods.base import BaseAdapter, DenoiseContext
-from src.methods.ljw.core import MethodState
+from src.methods.tada.scheduling_momentum import MomentumDEISMultistepScheduler
 
 
 class Adapter(BaseAdapter):
     """
-    ljw 推理加速方法适配器（对应配置 `configs/methods/ljw.yaml` 中的 `method.name: "ljw"`）。
+    TADA (Training-free Augmented DynAmics) 适配器。
 
-    按需选择你要重写的钩子（未重写的钩子会自动走 Baseline 标准逻辑）：
-    - 替换 Attention / Transformer / Scheduler / Cache 组件 -> 重写 `setup(self, pipe, cfg)`
-    - 每张图推理前清空跨步缓存状态 -> 重写 `before_sample(self, pipe, sample_meta)`
-    - 自定义单步去噪计算 -> 重写 `denoise_step(self, step_idx, timestep, ctx)`
-    - 深度改造整个去噪循环（如动态裁剪未缓存 Token） -> 重写 `denoise_loop(self, ctx)`
+    接入方式（纯插件式，不改 engine）：
+      1. `setup`               -> 把 FlowMatchEulerDiscreteScheduler 换成 MomentumDEISMultistepScheduler
+      2. `before_sample`       -> 每张图生成前重置 scheduler 内部多变量状态 _Xs / prev_force / _step_index
+      3. `prepare_timesteps`   -> 直接调 scheduler.set_timesteps，绕过 retrieve_timesteps（TADA scheduler 不接受 sigmas/mu）
+      4. 不覆盖 denoise_step / denoise_loop -> 引擎默认循环即可，因为 TADA scheduler.step 的签名
+         (model_output, timestep, sample, return_dict) 与 FlowMatchEulerDiscreteScheduler 完全兼容。
+
+    加速来源：
+      - `pipeline.num_inference_steps` 从 50 降到 25（TADA 的主要加速手段是更少步数下保持画质）
+      - 单步开销与 baseline 基本一致（transformer 前向主导），scheduler 内部多变量状态更新可忽略。
     """
 
     name = "ljw"
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         super().__init__(cfg)
-        self.state = MethodState()
-        self._orig_processors: dict[str, Any] | None = None
+        self._orig_scheduler: Any | None = None
 
     def setup(self, pipe: Any, cfg: dict[str, Any]) -> None:
-        pass
+        self._orig_scheduler = pipe.scheduler
+        p = self.params
+        pipe.scheduler = MomentumDEISMultistepScheduler(
+            num_train_timesteps=1000,
+            prediction_type="flow_prediction",
+            use_flow_sigmas=True,
+            flow_shift=float(p.get("flow_shift", 3.0)),
+            solver_order=int(p.get("solver_order", 3)),
+            nd=int(p.get("nd", 2)),
+            k=float(p.get("k", 1.0)),
+            final_sigmas_type="zero",
+            # benchmark=1: 第一次 step 时用当前 latents 反推多变量状态 _Xs（deterministic，无额外随机性）
+            # benchmark=0: 需外部先调用 scheduler.init_tada_latent(...)，会引入额外 randn
+            benchmark=int(p.get("benchmark", 1)),
+        )
 
     def before_sample(self, pipe: Any, sample_meta: dict[str, Any]) -> None:
         super().before_sample(pipe, sample_meta)
-        self.state.reset()
+        s = pipe.scheduler
+        if isinstance(s, MomentumDEISMultistepScheduler):
+            s._Xs = None
+            s.prev_force = [None] * (s.config.solver_order - 1)
+            s.lower_order_nums = 0
+            s._step_index = None
+            s._begin_index = None
 
-    def denoise_step(self, step_idx: int, timestep: Any, ctx: DenoiseContext) -> Any | None:
-        return None
-
-    def denoise_loop(self, ctx: DenoiseContext) -> Any | None:
-        return None
+    def prepare_timesteps(
+        self,
+        pipe: Any,
+        image_seq_len: int,
+        num_inference_steps: int,
+        device: Any,
+    ) -> tuple[Any, int] | None:
+        pipe.scheduler.set_timesteps(num_inference_steps, device=device)
+        return pipe.scheduler.timesteps, num_inference_steps
 
     def after_sample(self, pipe: Any, sample_meta: dict[str, Any]) -> dict[str, Any]:
+        s = pipe.scheduler
         return {
-            "skipped_steps": self.state.skipped_steps,
-            **self.state.extra_stats,
+            "tada_nd": int(s.config.nd),
+            "tada_solver_order": int(s.config.solver_order),
+            "tada_flow_shift": float(s.config.flow_shift),
+            "tada_benchmark": int(s.config.benchmark),
+            "tada_num_steps": int(s.num_inference_steps or 0),
         }
 
     def teardown(self, pipe: Any) -> None:
-        if self._orig_processors is not None:
-            pipe.transformer.set_attn_processor(dict(self._orig_processors))
-            self._orig_processors = None
+        if self._orig_scheduler is not None:
+            pipe.scheduler = self._orig_scheduler
+            self._orig_scheduler = None
