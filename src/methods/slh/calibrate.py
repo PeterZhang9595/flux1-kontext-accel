@@ -363,7 +363,13 @@ class _CalibrationRecorder(BaseAdapter):
         )
 
 
-def _run_tweedie_probe(cfg: dict[str, Any], pipe: Any, samples: list[dict[str, Any]], data_dir: Path) -> None:
+def _run_tweedie_probe(
+    cfg: dict[str, Any],
+    pipe: Any,
+    samples: list[dict[str, Any]],
+    data_dir: Path,
+    profile_path: str | None = None,
+) -> None:
     """
     Lightweight empirical verification for M4 (Tweedie-Recal):
     Measures cosine alignment and optimal least-squares alpha* between true fresh-anchor residual
@@ -377,6 +383,7 @@ def _run_tweedie_probe(cfg: dict[str, Any], pipe: Any, samples: list[dict[str, A
     probe_cfg["method"]["params"] = {
         "variant": "plan_b",
         "budget_steps": 16,
+        "profile_path": profile_path,
         "use_residual_smooth": True,
         "use_tweedie_recal": False,
         "use_kriging_gain": False,
@@ -386,9 +393,16 @@ def _run_tweedie_probe(cfg: dict[str, Any], pipe: Any, samples: list[dict[str, A
 
     orig_smooth = adapter._smooth_and_reintegrate
 
-    def hooked_smooth(ctx: DenoiseContext, step_idx: int, u_bar_b: torch.Tensor, tilde_u_b: torch.Tensor | None) -> torch.Tensor:
+    def hooked_smooth(
+        ctx: DenoiseContext,
+        step_idx: int,
+        u_bar_b: torch.Tensor,
+        tilde_u_b: torch.Tensor | None,
+        residuals_a: dict[str, torch.Tensor],
+        salience_tokens: torch.Tensor | None,
+    ) -> torch.Tensor:
         x_tilde = ctx.latents
-        x_hat = orig_smooth(ctx, step_idx, u_bar_b, tilde_u_b)
+        x_hat = orig_smooth(ctx, step_idx, u_bar_b, tilde_u_b, residuals_a, salience_tokens)
         sigma_b = adapter._sigmas_full[step_idx]
         if sigma_b >= 0.10:
             model_t = ctx.timesteps[step_idx].expand(x_hat.shape[0]).to(x_hat.dtype) / 1000
@@ -406,8 +420,12 @@ def _run_tweedie_probe(cfg: dict[str, Any], pipe: Any, samples: list[dict[str, A
             )[0][:, :target_len]
             du_true = (u_fresh - u_bar_b).float()
             dx_scaled = (x_hat - x_tilde).float() / max(sigma_b, 0.10)
-            sal = compute_edit_salience(
-                x_tilde, u_bar_b, sigma_b, ctx.image_latents, adapter._target_grid, adapter._ref_grid
+            sal = (
+                salience_tokens
+                if salience_tokens is not None
+                else compute_edit_salience(
+                    x_tilde, u_bar_b, sigma_b, ctx.image_latents, adapter._target_grid, adapter._ref_grid
+                )
             )
             if sal is not None:
                 for name, mask in (("bg", (sal < 0.25).float()), ("edit", (sal >= 0.50).float())):
@@ -477,7 +495,7 @@ def main() -> None:
 
     pipe = build_base_pipeline(cfg)
     if args.probe_tweedie:
-        _run_tweedie_probe(cfg, pipe, samples, data_dir)
+        _run_tweedie_probe(cfg, pipe, samples, data_dir, profile_path=args.out)
         return
 
     recorder = _CalibrationRecorder(cfg, power_exp=args.power_exp, edit_bg_floor=args.edit_bg_floor)
