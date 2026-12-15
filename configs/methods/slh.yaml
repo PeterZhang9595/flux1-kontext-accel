@@ -1,49 +1,20 @@
 _base_: "../baseline.yaml"
-experiment_name: "slh_seapost"
+experiment_name: "slh_idea4"
 
 method:
   name: "slh"
   params:
-    # Variant selector for the benchmark (locked on budget_steps=16 by default):
-    #   seapost_base : Line 2 — original full-image static PVR (K_full, prefix=7, inverse weights) + velocity linear smoothing
-    #   plan_a       : Line 3 — Evolved Plan A (M1: adaptive short prefix + ODE weights; M2: strict / elastic edit-salience PVR)
-    #   plan_b       : Line 4 — New Plan B (same static PVR anchors as Line 2 + toggleable M3 Res-PoST / M4 Tweedie-Recal / M5 Kriging-Gain)
-    #   plan_ab      : Line 5 — Flagship combination (Evolved Plan A + New Plan B)
-    #   seacache     : Pure forward online threshold SeaCache (no postdictive smoothing)
-    variant: "seapost_base"
-
-    # Shared PVR budget & SeaCache probe settings
+    # idea4 = post-replay DP with stale-cache penalty. idea2 = same DP with lambda=0.
+    # seapost_base = original full-image PVR. seacache = online SEA without replay.
+    variant: "idea4"
     budget_steps: 16
-    dense_prefix: null              # null -> 7 for seapost_base/plan_b; adaptive [min_prefix..max_prefix] for plan_a/plan_ab
+    dense_prefix: 7
+    idea4_profile: "src/methods/slh/profiles/kontext_idea4.json"
+    stale_lambda: 1.0
+
+    # Keep the historical PVR baseline separate. The new profile also includes K_full.
     profile_path: "src/methods/slh/profiles/kontext_pvr.json"
-    temporal_power: 0.5             # Original PoSTCache inverse-spacing power (used by seapost_base & plan_b)
-    power_exp: 2.0
-    threshold: 0.45                 # Used only when variant="seacache" or elastic fallback without profile
-
-    # Evolved Plan A (Mainline 1: M1 + M2)
-    plan_a_mode: "elastic"          # elastic (dataset-mean budget_steps) | strict (exact budget_steps/image) | static_pvr
-    use_edit_kernel: true
-    edit_bg_floor: 0.30             # Balanced background floor (protects background PSNR while focusing on edits)
-    plan_a_min_prefix: 5            # Safe early-exit minimum ONLY for genuinely local edits (mean_sal <= 0.35)
-    plan_a_max_prefix: 7            # Full PoSTCache prefix preserved for global / character_ref / style_ref redraws
-    prefix_converge_tol: 0.08       # Relative L1 stability threshold on edit salience S(h,w) to exit prefix early
-    prefix_local_max_salience: 0.35 # Require >=65% static background before allowing prefix < 7
-    ode_weight_mode: "inverse"      # Keep PoSTCache inverse-spacing weights (verified critical for early layout)
-    ode_weight_power: 0.5
-    slide_radius: 2
-    surge_ratio: 1.25               # Early-trigger ratio before window center (never delays past PVR center)
-    flex_reserve: 3                 # M2 elastic: base skeleton = budget - 3 (=13), elastic quota up to 6 -> [13..19], mean=16.0
-    max_flex_steps: 6
-
-    # New Plan B (Mainline 2: M3 + M4 + M5, independently toggleable for single-factor ablation)
-    use_residual_smooth: true       # M3 (Res-PoST): 3072-d DiT residual-space interpolation + closed-loop AdaLN reintegration
-    residual_use_sigma_progress: true
-    use_tweedie_recal: true         # M4 (Tweedie-Recal): zero-NFE Flow-Matching Jacobian anchor velocity recalibration
-    tweedie_alpha_bg: 0.40          # Matched to probe mean_alpha*=+0.415 on static bg (avoids global overshoot)
-    tweedie_alpha_edit: 0.0         # Disabled on edited/global regions (probe: cos=+0.16, mean_alpha*=-0.17 -> zero harm)
-    tweedie_sigma_min: 0.15         # Floor on sigma_b to prevent late-step 1/sigma noise amplification
-    tweedie_max_ratio: 0.25         # GPU-only relative L2 norm guard ||delta_u|| <= 0.25 * ||u_bar_b||
-    use_kriging_gain: true          # M5 (Kriging-Gain): dual-region MMSE smoothing gains from calibrated covariance kernels
-
-    # Optional per_sample_perf.jsonl from the same dataset/split to lock identical refresh steps
+    temporal_power: 0.5
     replay_log: null
+    threshold: 0.45
+    power_exp: 2.0
