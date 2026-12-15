@@ -6,6 +6,8 @@ method:
   params:
     # idea4 = post-replay DP with stale-cache penalty. idea2 = same DP with lambda=0.
     # seapost_base = original full-image PVR. seacache = online SEA without replay.
+    # partial_post = PVR + partial observations. For the 14-anchor trial set
+    # budget_steps=14 and use {48: 1.0} for A or the mapping below for B.
     variant: "idea4"
     budget_steps: 16
     dense_prefix: 7
@@ -15,6 +17,7 @@ method:
     # Keep the historical PVR baseline separate. The new profile also includes K_full.
     profile_path: "src/methods/slh/profiles/kontext_pvr.json"
     temporal_power: 0.5
+    partial_weights: {45: 0.5, 48: 1.0}  # one-based, used only by partial_post
     replay_log: null
     threshold: 0.45
     power_exp: 2.0

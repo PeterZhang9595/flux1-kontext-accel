@@ -20,11 +20,12 @@ from .core import (
     smooth_endpoint,
 )
 from .idea4 import Costs
+from .partial import capture_anchor, observe_velocity, plan_observations
 from .pvr import PVRProfile, select_pvr_anchors
 
 
 class Adapter(BaseAdapter):
-    """Identical SeaPoST forward/replay for the static baseline and both DP schedules."""
+    """SeaPoST with PVR or DP anchors and optional in-interval partial observations."""
 
     name = "slh"
 
@@ -39,6 +40,7 @@ class Adapter(BaseAdapter):
         if self.variant == "seacache" and (not math.isfinite(self.threshold) or self.threshold < 0):
             raise ValueError("Invalid SEA threshold.")
         self.anchors = set()
+        self.partial_plan = {}
         self.n_steps = None
         self.replay = {}
         if p.get("replay_log"):
@@ -55,7 +57,7 @@ class Adapter(BaseAdapter):
             costs = Costs.load(p.get("idea4_profile", "src/methods/slh/profiles/kontext_idea4.json"))
             self.n_steps = costs.post.shape[0]
             self.anchors = set(costs.solve(self.budget, self.prefix, self.stale_lambda))
-        elif self.variant == "seapost_base":
+        elif self.variant in ("seapost_base", "partial_post"):
             if not self.replay:
                 profile = PVRProfile.load(p.get("profile_path", "src/methods/slh/profiles/kontext_pvr.json"))
                 self.n_steps = profile.num_steps
@@ -72,6 +74,8 @@ class Adapter(BaseAdapter):
                 )
                 if len(self.anchors) != self.budget:
                     raise ValueError("Baseline PVR failed to select the requested budget.")
+                if self.variant == "partial_post":
+                    self.partial_plan = plan_observations(self.anchors, p.get("partial_weights"))
         elif self.variant != "seacache":
             raise ValueError(f"Unsupported SLH variant {self.variant!r}.")
         self._reset_sample()
@@ -79,12 +83,19 @@ class Adapter(BaseAdapter):
     def setup(self, pipe, cfg):
         if getattr(pipe.transformer, "is_cache_enabled", False):
             raise ValueError("Disable built-in Transformer caches for SLH.")
+        if self.partial_plan:
+            model = pipe.transformer
+            if len(model.transformer_blocks) != 19 or len(model.single_transformer_blocks) != 38:
+                raise ValueError("partial_post requires FLUX with 19 double and 38 single blocks.")
 
     def _reset_sample(self):
         self.residuals = {}
         self.proposals = []
         self.start = None
         self.refresh_steps = []
+        self.partial_steps = []
+        self.middle = None
+        self.observation = None
         self.skipped = self.smoothed_intervals = self.smoothed_steps = 0
         self.indicator = self.sea_filter = None
         self.distance = 0.0
@@ -108,6 +119,8 @@ class Adapter(BaseAdapter):
             raise ValueError(f"Profile has {self.n_steps} steps, engine requested {n}. Recalibrate.")
         if ctx.joint_attention_kwargs:
             raise ValueError("SLH does not support custom joint attention arguments.")
+        if self.partial_plan and ctx.do_true_cfg:
+            raise ValueError("partial_post requires the baseline single-branch distilled guidance.")
         if self.variant == "seacache":
             grid = ImageGrid.from_ids(ctx.latent_ids[: ctx.latents.shape[1]])
             self.sea_filter = SeaFilter(
@@ -151,7 +164,12 @@ class Adapter(BaseAdapter):
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     predicted = predict_cached(ctx, x, t, self.residuals)
-            velocity = refresh(ctx, x, t, self.residuals)
+            # A shared anchor can close one interval and supply the next cache.
+            # Its new middle residuals must not replace the previous observation.
+            if step_idx in self.partial_plan:
+                velocity, self.middle = capture_anchor(ctx, x, t, self.residuals)
+            else:
+                velocity = refresh(ctx, x, t, self.residuals)
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     x = smooth_endpoint(
@@ -161,7 +179,9 @@ class Adapter(BaseAdapter):
                         step_idx,
                         velocity - predicted,
                         self.sigmas,
+                        self.observation,
                     )
+                self.observation = None
                 self.smoothed_intervals += 1
                 self.smoothed_steps += len(self.proposals)
                 self.proposals.clear()
@@ -170,7 +190,16 @@ class Adapter(BaseAdapter):
         else:
             with profile("denoise_dit_cond_ms"):
                 velocity = predict_cached(ctx, x, t, self.residuals, embedding)
-            self.skipped += 1
+            planned = self.partial_plan.get(self.refresh_steps[-1] - 1) if self.partial_plan else None
+            if planned is not None and step_idx == planned[0]:
+                # Keep the ordinary cached proposal on the forward path. Only the
+                # later replay may use this extra measurement; never step twice.
+                partial = observe_velocity(ctx, x, t, self.middle)
+                self.observation = (step_idx, planned[1], partial)
+                self.middle = None
+                self.partial_steps.append(step_idx + 1)
+            else:
+                self.skipped += 1
             if self.variant != "seacache":
                 self.proposals.append((step_idx, velocity))
 
@@ -186,7 +215,7 @@ class Adapter(BaseAdapter):
             "variant": self.variant,
             "refresh_steps": self.refresh_steps,
             "skipped_steps": self.skipped,
-            "refresh_ratio": count / max(count + self.skipped, 1),
+            "refresh_ratio": count / max(count + self.skipped + len(self.partial_steps), 1),
             "smoothed_steps": self.smoothed_steps,
             "smoothed_intervals": self.smoothed_intervals,
             "prefix_used": self.prefix if self.n_steps else None,
@@ -194,6 +223,13 @@ class Adapter(BaseAdapter):
         }
         if self.variant in ("idea2", "idea4"):
             result["stale_lambda"] = self.stale_lambda
+        if self.partial_plan:
+            result.update(
+                partial_steps=self.partial_steps,
+                partial_weights={str(m + 1): w for m, w in self.partial_plan.values()},
+                full_refresh_count=count,
+                partial_refresh_count=len(self.partial_steps),
+            )
         self._reset_sample()
         return result
 

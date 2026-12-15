@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,7 +88,7 @@ def _refresh_branch(
     pooled_text: torch.Tensor,
     text_ids: torch.Tensor,
     branch: str,
-    residuals: dict[str, torch.Tensor],
+    residuals: dict[str, torch.Tensor] | None,
 ) -> torch.Tensor:
     transformer = ctx.pipe.transformer
     target_length = ctx.latents.shape[1]
@@ -99,12 +99,13 @@ def _refresh_branch(
         embedded_target = output[:, :target_length]
 
     def capture_residual(_module: Any, args: tuple[torch.Tensor, ...]) -> None:
-        assert embedded_target is not None
+        assert embedded_target is not None and residuals is not None
         residuals[branch] = args[0][:, :target_length] - embedded_target
 
-    embedding_hook = transformer.x_embedder.register_forward_hook(capture_embedding)
-    residual_hook = transformer.norm_out.register_forward_pre_hook(capture_residual)
-    try:
+    with ExitStack() as stack:
+        if residuals is not None:
+            stack.callback(transformer.x_embedder.register_forward_hook(capture_embedding).remove)
+            stack.callback(transformer.norm_out.register_forward_pre_hook(capture_residual).remove)
         velocity = transformer(
             hidden_states=noisy_input,
             timestep=timestep,
@@ -116,9 +117,6 @@ def _refresh_branch(
             joint_attention_kwargs=ctx.joint_attention_kwargs,
             return_dict=False,
         )[0]
-    finally:
-        embedding_hook.remove()
-        residual_hook.remove()
     return velocity[:, :target_length]
 
 
@@ -153,13 +151,14 @@ def refresh(
     ctx: DenoiseContext,
     latents: torch.Tensor,
     model_timestep: torch.Tensor,
-    residuals: dict[str, torch.Tensor],
+    residuals: dict[str, torch.Tensor] | None,
 ) -> torch.Tensor:
     noisy = torch.cat([latents, ctx.image_latents], dim=1) if ctx.image_latents is not None else latents
 
     def branch(label, prompt, pooled, ids):
+        stage = f"denoise_dit_{label}_ms" if residuals is not None else "method_partial_refresh_ms"
         timer = (
-            ctx.profiler.stage(f"denoise_dit_{label}_ms", category="denoise_breakdown")
+            ctx.profiler.stage(stage, category="denoise_breakdown")
             if ctx.profiler
             else nullcontext()
         )
@@ -182,13 +181,25 @@ def smooth_endpoint(
     b: int,
     innovation: torch.Tensor,
     sigmas: list[float],
+    observation: tuple[int, float, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Same rounding as SeaPoST: velocities in model dtype, replay accumulator in FP32."""
     x = x_next.float()
     correction = innovation.float()
+    if observation is not None:
+        m, weight, partial = observation
+        # The base interpolation already corrects step m. Add only the remaining
+        # discrepancy with a triangular weight that vanishes at both endpoints.
+        if not a < m < b or proposals[m - a - 1][0] != m:
+            raise ValueError("Partial observation does not match the replay interval.")
+        linear = proposals[m - a - 1][1].float() + ((m - a) / (b - a)) * correction
+        delta = partial.float() - linear
     for k, proposal in proposals:
-        u = (proposal.float() + ((k - a) / (b - a)) * correction).to(proposal.dtype)
-        x = x + (sigmas[k + 1] - sigmas[k]) * u.float()
+        u = proposal.float() + ((k - a) / (b - a)) * correction
+        if observation is not None:
+            h = min((k - a) / (m - a), (b - k) / (b - m))
+            u = u + (weight * h) * delta
+        x = x + (sigmas[k + 1] - sigmas[k]) * u.to(proposal.dtype).float()
     return x.to(x_next.dtype)
 
 
