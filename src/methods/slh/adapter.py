@@ -90,28 +90,28 @@ class Adapter(BaseAdapter):
         self.temporal_power = float(self.params.get("temporal_power", 0.5))
 
         # Evolved Plan A parameters (M1 + M2)
-        raw_mode = str(self.params.get("plan_a_mode", "strict")).strip().lower()
+        raw_mode = str(self.params.get("plan_a_mode", "elastic")).strip().lower()
         if raw_mode not in PLAN_A_MODE_ALIASES:
             raise ValueError(f"plan_a_mode must be one of {sorted(PLAN_A_MODE_ALIASES.keys())}.")
         self.plan_a_mode = PLAN_A_MODE_ALIASES[raw_mode]
         self.use_edit_kernel = bool(self.params.get("use_edit_kernel", True))
         self.edit_bg_floor = float(self.params.get("edit_bg_floor", 0.30))
-        self.plan_a_min_prefix = int(self.params.get("plan_a_min_prefix", 3))
-        self.plan_a_max_prefix = int(self.params.get("plan_a_max_prefix", 5))
+        self.plan_a_min_prefix = int(self.params.get("plan_a_min_prefix", 5))
+        self.plan_a_max_prefix = int(self.params.get("plan_a_max_prefix", 7))
         self.prefix_converge_tol = float(self.params.get("prefix_converge_tol", 0.08))
-        self.ode_weight_power = float(self.params.get("ode_weight_power", 0.25))
-        self.ode_weight_mode = str(self.params.get("ode_weight_mode", "ode")).strip().lower()
+        self.prefix_local_max_salience = float(self.params.get("prefix_local_max_salience", 0.35))
+        self.ode_weight_power = float(self.params.get("ode_weight_power", 0.5))
+        self.ode_weight_mode = str(self.params.get("ode_weight_mode", "inverse")).strip().lower()
         self.slide_radius = int(self.params.get("slide_radius", 2))
         self.surge_ratio = float(self.params.get("surge_ratio", 1.25))
-        self.quiet_ratio = float(self.params.get("quiet_ratio", 0.85))
-        self.flex_reserve = int(self.params.get("flex_reserve", 4))
+        self.flex_reserve = int(self.params.get("flex_reserve", 3))
         self.max_flex_steps = int(self.params.get("max_flex_steps", max(self.flex_reserve * 2, 1)))
 
         # New Plan B parameters (M3 + M4 + M5, each independently toggleable for ablation)
         self.use_residual_smooth = bool(self.params.get("use_residual_smooth", True))
         self.residual_use_sigma_progress = bool(self.params.get("residual_use_sigma_progress", True))
         self.use_tweedie_recal = bool(self.params.get("use_tweedie_recal", True))
-        self.tweedie_alpha_bg = float(self.params.get("tweedie_alpha_bg", 0.75))
+        self.tweedie_alpha_bg = float(self.params.get("tweedie_alpha_bg", 0.40))
         self.tweedie_alpha_edit = float(self.params.get("tweedie_alpha_edit", 0.0))
         self.tweedie_sigma_min = float(self.params.get("tweedie_sigma_min", 0.15))
         self.tweedie_max_ratio = float(self.params.get("tweedie_max_ratio", 0.25))
@@ -263,8 +263,6 @@ class Adapter(BaseAdapter):
             budget = min(self.budget_steps, total_steps)
             if self.dense_prefix is not None:
                 fixed_prefix = self.dense_prefix
-            elif self._is_plan_a:
-                fixed_prefix = self.plan_a_min_prefix
             else:
                 fixed_prefix = default_dense_prefix(budget, total_steps)
             fixed_prefix = max(1, min(fixed_prefix, budget - 1))
@@ -467,11 +465,11 @@ class Adapter(BaseAdapter):
                     self._interval_dists.append(step_dist)
                 return False
 
-            # Symmetrical, non-hair-trigger sliding rule (replaces noisy is_post_peak):
-            # - Before center: fire early ONLY on a genuine edit-salience surge.
-            # - At center:     fire at PVR's optimal center unless interval is genuinely quiet.
-            # - After center:  fire as soon as activity resumes (or guaranteed at hi).
-            trigger = step_idx >= hi
+            # Conservative sliding rule:
+            # - Before center: fire early ONLY on a genuine rising edit-salience surge.
+            # - At or after center: fire immediately at PVR's optimal center (never delay past center,
+            #   which previously created long trailing gaps and degraded style_ref/character_ref).
+            trigger = step_idx >= center
             if not trigger and step_dist is not None:
                 self._window_dists.append(step_dist)
                 baseline = (
@@ -479,16 +477,9 @@ class Adapter(BaseAdapter):
                     if self._interval_dists
                     else (sum(self._window_dists) / len(self._window_dists))
                 )
-                if step_idx < center:
-                    is_rising = len(self._window_dists) < 2 or step_dist >= self._window_dists[-2]
-                    if baseline > 1e-12 and step_dist >= self.surge_ratio * baseline and is_rising:
-                        trigger = True
-                elif step_idx == center:
-                    if baseline <= 1e-12 or step_dist >= self.quiet_ratio * baseline:
-                        trigger = True
-                else:
-                    if baseline <= 1e-12 or step_dist >= baseline:
-                        trigger = True
+                is_rising = len(self._window_dists) < 2 or step_dist >= self._window_dists[-2]
+                if baseline > 1e-12 and step_dist >= self.surge_ratio * baseline and is_rising:
+                    trigger = True
 
             if trigger:
                 self._active_win_idx += 1
@@ -738,17 +729,22 @@ class Adapter(BaseAdapter):
 
             if self._use_adaptive_prefix and not self._schedule_finalized:
                 cur_prefix = step_idx + 1
-                min_p = max(1, min(self.plan_a_min_prefix, self.budget_steps - 1))
-                max_p = max(min_p, min(self.plan_a_max_prefix, self.budget_steps - 1))
-                converged = False
-                if cur_prefix >= min_p and salience_tokens is not None and self._prev_salience is not None:
-                    delta_s = (
-                        (salience_tokens - self._prev_salience).abs().mean()
-                        / self._prev_salience.abs().mean().clamp_min(1e-6)
-                    )
-                    converged = float(delta_s.item()) <= self.prefix_converge_tol
+                default_p = default_dense_prefix(min(self.budget_steps, total_steps), total_steps)
+                max_p = max(1, min(self.plan_a_max_prefix, default_p, self.budget_steps - 1))
+                min_p = max(1, min(self.plan_a_min_prefix, max_p))
+                can_exit_early = False
+                if cur_prefix >= min_p and cur_prefix < max_p and salience_tokens is not None and self._prev_salience is not None:
+                    # Only shorten prefix (5..6 instead of 7) on genuinely local edits with large static bg;
+                    # global/character/style redraws keep full max_p (=7) to protect early layout!
+                    mean_sal = float(salience_tokens.mean().item())
+                    if mean_sal <= self.prefix_local_max_salience:
+                        delta_s = (
+                            (salience_tokens - self._prev_salience).abs().mean()
+                            / self._prev_salience.abs().mean().clamp_min(1e-6)
+                        )
+                        can_exit_early = float(delta_s.item()) <= self.prefix_converge_tol
                 self._prev_salience = salience_tokens
-                if cur_prefix >= max_p or (cur_prefix >= min_p and (converged or salience_tokens is None)):
+                if cur_prefix >= max_p or can_exit_early:
                     self._finalize_pvr_schedule(total_steps, prefix_len=cur_prefix)
             elif self._use_adaptive_prefix:
                 self._prev_salience = None

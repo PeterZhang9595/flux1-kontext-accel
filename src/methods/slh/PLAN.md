@@ -45,32 +45,21 @@
 
 目标：在保住 `plan_a` v1 已验证的 `SSIM / LPIPS / DINOv2` 涨幅的同时，全面收复并大幅超越 `seapost_base` 的 `PSNR`。
 
-### M1. Kontext 自适应短前缀 + ODE 步长对齐时间权重
-1. **自适应参考图收敛前缀（`plan_a_min_prefix = 3` .. `plan_a_max_prefix = 5`）**：
-   - 在每步完整刷新后，通过 Flow Matching 一步干净图估计 $\hat{x}_0 = x_t - \sigma_t \bar{u}_t$ 计算归一化编辑显著图 $S_t(h, w) \in [0, 1]$。
-   - 前 `min_prefix = 3` 步强制全算；在步 3..4 之间监测相邻两步编辑显著图的相对 L1 变化率：
-     $$\Delta S_t = \frac{\|S_t - S_{t-1}\|_1}{\|S_{t-1}\|_1 + \epsilon}$$
-     一旦 $\Delta S_t \le \tau_{\text{prefix}}$（默认 `0.08`，说明背景与编辑区域定位已稳定）或达到 `max_prefix = 5`，立即结束前缀阶段，将已执行的步 `[0 .. p-1]` 作为 `already_selected` 传入条件贪心 PVR，把省出的 **2–4 个满血 DiT 步**直接释放到中后期区间！
-2. **ODE 积分一致的时间权重 $\gamma_k^{\text{ODE}}$**：
-   - 在 Flow Matching ODE $x_{k+1} = x_k + (\sigma_{k+1} - \sigma_k) u_k$ 中，单步速度误差对潜变量的直接积分贡献正比于 $\delta_k = |\sigma_{k+1} - \sigma_k|$。
-   - 将原版逆步长权重 $\delta_k^{-0.5}$ 修正为温和的正向 ODE 权重（默认 `ode_weight_mode = "ode"`, `p = 0.25`，归一并截断至 `[0.5, 2.0]`）：
-     $$\tilde{\gamma}_k^{\text{ODE}} = \left(\frac{\delta_k + \epsilon}{\text{median}_j \delta_j}\right)^p$$
-     彻底消除步 25..48 的大步长饥饿空洞。
+### M1. Kontext 局部感知安全前缀（`5..7` 步）与原版逆步长权重守卫
+1. **局部感知自适应前缀（`plan_a_min_prefix = 5` .. `plan_a_max_prefix = 7`）**：
+   - 首轮消融证伪了“全类别一律砍到 3 步前缀 + `ode` 权重”的假设：在 `character_ref / style_ref / global` 上，前 7 步仍在从零构建全局构图与新姿态，强砍前缀会让这些类别暴跌 `3–6 dB`。
+   - 因此改为**安全局部早退策略**：保留 PoSTCache 验证过的 `inverse` 逆步长权重与默认 7 步前缀上限；**仅当全图编辑显著图均值 $\text{mean}(S_t) \le 0.35$（确认为大面积静止背景的局部编辑）且相邻步变化率 $\Delta S_t \le 0.08$ 时**，才允许在步 5–6 提前结束前缀，把省出的 1–2 个满血步释放给中后期细节。
 
-### M2. 保留全局 DC 演化的双核标定 + `strict` / `elastic` 双模式在线调度
-1. **按时间均值中心化的跨步协方差核（修复 DC 盲区，兼顾背景 PSNR）**：
-   - 在 [`calibrate.py`](calibrate.py) 中，以每个空间 Token 与通道的**时间均值**作中心化（替代旧版空间均值中心化）：
-     $$\delta z_t(s, c) = z_t(s, c) - \frac{1}{T}\sum_{\tau=0}^{T-1} z_\tau(s, c), \qquad K_{ij} = \frac{1}{NC}\sum_{n=1}^N \sum_s \tilde{w}_s^{(n)} \langle \delta z_i^{(n)}(s),\, \delta z_j^{(n)}(s) \rangle$$
-   - 既完整保留全图色调/光照等 DC 速度演化、天然兼容 17 种多长宽比分辨率桶，又将默认 `edit_bg_floor` 由 `0.15` 提升至 `0.30` 防止背景 PSNR 受损；同步流式记录速度核（`K_edit / K_bg / K_full`）与 3072 维深层残差核（`K_res_edit / K_res_bg / K_res_full`），总大小仅 ~55 KiB。
+### M2. 核分离标定（空间中心化 PVR 核 + 无中心化残差 Kriging 核）与弹性预算
+1. **彻底分离 PVR 选点核与 M5 Kriging 核（消除中段黑洞）**：
+   - **PVR 选点核**（`K_edit / K_bg / K_full`）：使用经 12 月 7 日实测验证的**空间均值中心化**（避免时间均值中心化把轨迹中段步 15..35 的对角方差压塌为 0 导致 PVR 漏选锚点），配合余弦显著图 $S(h,w)$ 与 `edit_bg_floor = 0.30`；
+   - **M5 残差 Kriging 核**（`K_res_edit / K_res_bg / K_res_full`）：使用**无中心化原始二阶矩** $Q_{ij} = \frac{1}{NC}\sum \tilde{w}_s \langle \mathbf{R}_i, \mathbf{R}_j \rangle$，既保证双端点 Kriging 公式代数精确且保留全局 DC 演化，又完全不干扰 PVR 选点。
 2. **两种严格可控的在线调度模式（通过 `plan_a_mode` 一键切换）**：
+   - **`plan_a_mode = "elastic"`（默认，全集均值严格锁死 `budget_steps = 16.0`）**：
+     骨架预算设为 `budget - flex_reserve`（默认 `16 - 3 = 13`），单图最多触发 `max_flex_steps = 6` 次弹性补点（步数区间 `[13, 19]`），离线二分自动解出精确阈值 $\delta^\star$ 使全集均步 = `16.0`。
    - **`plan_a_mode = "strict"`（单图严格锁死 `budget_steps = 16`）**：
-     删除易误触的 `is_post_peak`，改用对称三段式滑窗规则（窗口 `[lo, center, hi]`）：
-     - `step < center`：仅在编辑重心 SEA 距离持续上升且发生真实突增（`step_dist >= surge_ratio * baseline`）时提前落锚；
-     - `step == center`：正常区间直接在 PVR 最优中心 `center` 落锚，仅当区间明显平静（`step_dist < quiet_ratio * baseline`）才向后延迟；
-     - `step > center`：一旦活跃恢复（`step_dist >= baseline`）或到达 `hi` 立即落锚。
-   - **`plan_a_mode = "elastic"`（全集均值严格锁死 `budget_steps = 16.0`）**：
-     修复旧版 `flex` 上限锁死在 `budget` 的 Bug：将骨架预算设为 `budget - flex_reserve`（默认 `16 - 4 = 12`），允许单图最多触发 `max_flex_steps = 8` 次弹性补点（单图步数区间 `[12, 20]`），并用 10 条校准轨迹二分自动解出精确阈值 $\delta^\star$ 使全集平均步数严格等于 `16.0`——简单局部编辑省出步数借给困难全局/风格重绘样本。
-   - **`plan_a_mode = "static_pvr"`**：纯 M1 短前缀 + ODE 权重 + `K_edit` 静态选点（用于独立消融 M1 vs M2）。
+     采用保守滑窗规则：窗口中心前仅在持续突增时提前落锚，到达 `center` 立即落锚（不再向后拖延制造长空洞）。
+   - **`plan_a_mode = "static_pvr"`**：纯 `K_edit` 静态 PVR（与 `seapost_base` 同为 7 步前缀，纯粹隔离 `K_edit` vs `K_full`）。
 
 ---
 
@@ -92,7 +81,7 @@
 - **零 NFE 修正公式（纯 GPU 无同步保护）**：
   $$\alpha(h, w) = \big(1 - S(h, w)\big)\,\alpha_{\text{bg}} + S(h, w)\,\alpha_{\text{edit}}, \qquad \Delta u_b = \frac{\alpha(h, w)}{\max(\sigma_b, \sigma_{\min})}\,(\hat{x}_b - \tilde{x}_b)$$
   $$\hat{u}_b^{\text{recal}} = \bar{u}_b + \min\!\left(1,\; \frac{\rho_{\max}\,\|\bar{u}_b\|_2}{\|\Delta u_b\|_2}\right)\Delta u_b$$
-  默认 $\alpha_{\text{bg}} = 0.75,\; \alpha_{\text{edit}} = 0.0,\; \sigma_{\min} = 0.15,\; \rho_{\max} = 0.25$（由 `--probe-tweedie` 实证确立：局部编辑静止背景上 $\cos = +0.689,\; \alpha^\star = +0.959$，而全图重绘/编辑区 $\cos = +0.160,\; \alpha^\star = -0.218$）；编辑显著图采用绝对余弦失配度 $S(h,w) = \text{clip}\big(\frac{1-\cos(\hat{x}_0, x_{\text{ref}})-0.08}{0.37},\, 0,\, 1\big)$，在 64 维潜空间内二阶抑制背景估计底噪并自然区分局部静止背景（$S \approx 0$）与全图重绘（$S \approx 1$）。
+  默认 $\alpha_{\text{bg}} = 0.40,\; \alpha_{\text{edit}} = 0.0,\; \sigma_{\min} = 0.15,\; \rho_{\max} = 0.25$（对齐 `--probe-tweedie` 实测均值 `mean_alpha* = +0.415`、避免 `0.75` 在 `global` 上轻微过冲；同时编辑/全图重绘区 $\cos = +0.159,\; \alpha^\star = -0.171$ 严格置零）；编辑显著图采用绝对余弦失配度 $S(h,w) = \text{clip}\big(\frac{1-\cos(\hat{x}_0, x_{\text{ref}})-0.08}{0.37},\, 0,\, 1\big)$。
 
 ### M5. `Kriging-Gain`：基于离线双区域误差协方差核的闭式 MMSE 平滑增益
 - **核心洞察**：原版 PoSTCache 估算协方差核 $K$ 用于 PVR 选点，却在平滑阶段扔掉 $K$ 退回拍脑袋步号线性权重 $(k-a)/(b-a)$。

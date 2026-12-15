@@ -21,26 +21,26 @@ method:
     threshold: 0.45                 # Used only when variant="seacache" or elastic fallback without profile
 
     # Evolved Plan A (Mainline 1: M1 + M2)
-    plan_a_mode: "strict"           # strict (exact budget_steps/image) | elastic (dataset-mean budget_steps) | static_pvr
+    plan_a_mode: "elastic"          # elastic (dataset-mean budget_steps) | strict (exact budget_steps/image) | static_pvr
     use_edit_kernel: true
-    edit_bg_floor: 0.30             # Balanced background floor (raised from 0.15 to protect background PSNR)
-    plan_a_min_prefix: 3            # M1 adaptive prefix minimum (Kontext anchors layout rapidly via x_ref)
-    plan_a_max_prefix: 5            # M1 adaptive prefix maximum (frees 2-4 full steps to mid/late ODE steps)
+    edit_bg_floor: 0.30             # Balanced background floor (protects background PSNR while focusing on edits)
+    plan_a_min_prefix: 5            # Safe early-exit minimum ONLY for genuinely local edits (mean_sal <= 0.35)
+    plan_a_max_prefix: 7            # Full PoSTCache prefix preserved for global / character_ref / style_ref redraws
     prefix_converge_tol: 0.08       # Relative L1 stability threshold on edit salience S(h,w) to exit prefix early
-    ode_weight_mode: "ode"          # ode (gamma ~ delta_sigma^p) | uniform | inverse
-    ode_weight_power: 0.25          # Gentle ODE weighting (avoids starving steps 5..25 while densifying 25..49)
+    prefix_local_max_salience: 0.35 # Require >=65% static background before allowing prefix < 7
+    ode_weight_mode: "inverse"      # Keep PoSTCache inverse-spacing weights (verified critical for early layout)
+    ode_weight_power: 0.5
     slide_radius: 2
-    surge_ratio: 1.25               # Early-trigger ratio before window center (no noisy is_post_peak hair-trigger)
-    quiet_ratio: 0.85               # Delay past center only when interval is genuinely quiet
-    flex_reserve: 4                 # M2 elastic: base skeleton = budget - 4 (=12), elastic quota up to 2*4 (=8 -> [12..20], mean=16.0)
-    max_flex_steps: 8
+    surge_ratio: 1.25               # Early-trigger ratio before window center (never delays past PVR center)
+    flex_reserve: 3                 # M2 elastic: base skeleton = budget - 3 (=13), elastic quota up to 6 -> [13..19], mean=16.0
+    max_flex_steps: 6
 
     # New Plan B (Mainline 2: M3 + M4 + M5, independently toggleable for single-factor ablation)
     use_residual_smooth: true       # M3 (Res-PoST): 3072-d DiT residual-space interpolation + closed-loop AdaLN reintegration
     residual_use_sigma_progress: true
     use_tweedie_recal: true         # M4 (Tweedie-Recal): zero-NFE Flow-Matching Jacobian anchor velocity recalibration
-    tweedie_alpha_bg: 0.75          # Empirically validated on local static bg (probe: cos=+0.69, alpha*=+0.96 -> safe 0.75)
-    tweedie_alpha_edit: 0.0         # Disabled on edited/global regions (probe: cos=+0.16, mean_alpha*=-0.22 -> zero harm)
+    tweedie_alpha_bg: 0.40          # Matched to probe mean_alpha*=+0.415 on static bg (avoids global overshoot)
+    tweedie_alpha_edit: 0.0         # Disabled on edited/global regions (probe: cos=+0.16, mean_alpha*=-0.17 -> zero harm)
     tweedie_sigma_min: 0.15         # Floor on sigma_b to prevent late-step 1/sigma noise amplification
     tweedie_max_ratio: 0.25         # GPU-only relative L2 norm guard ||delta_u|| <= 0.25 * ||u_bar_b||
     use_kriging_gain: true          # M5 (Kriging-Gain): dual-region MMSE smoothing gains from calibrated covariance kernels

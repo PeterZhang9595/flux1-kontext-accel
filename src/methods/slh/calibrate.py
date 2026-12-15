@@ -91,24 +91,60 @@ def select_calibration_samples(
     return selected
 
 
-def temporal_weighted_gram(
+def spatial_weighted_gram(
     seq: torch.Tensor,
     weights: torch.Tensor,
     *,
     chunk_tokens: int = 256,
 ) -> np.ndarray:
     """
-    Compute the PSD [T, T] cross-timestep covariance kernel by centering each spatial token
-    and channel around its *temporal* mean:
-        delta_z(t, s, c) = z(t, s, c) - mean_t z(t, s, c)
+    Compute the PSD [T, T] PVR covariance kernel by subtracting the weighted *spatial* mean
+    at each timestep:
+        delta_z(t, s, c) = z(t, s, c) - sum_{s'} w_{s'} z(t, s', c)
         K_{ij} = (1 / C) * sum_s w_s * <delta_z(i, s), delta_z(j, s)>
 
-    Unlike spatial-mean centering, temporal-mean centering:
-    1. Preserves global DC tone/lighting velocity evolution across timesteps;
-    2. Works seamlessly across arbitrary multi-aspect Kontext resolution buckets;
-    3. Gives algebraically exact empirical MMSE Kriging gains g*_{k|a,b} for all (a, k, b).
+    Why spatial-mean centering (NOT temporal-mean centering) for PVR:
+    Temporal-mean centering collapses diagonal variance K_{tt} -> 0 in the middle of a
+    monotone denoising trajectory (steps ~15..35), tricking PVR into leaving a massive
+    mid-trajectory anchor gap. Spatial-mean centering preserves positive variance across all
+    denoising stages and matches the verified 32.45 dB baseline PVR schedule.
+    """
+    t_steps, seq_len, channels = seq.shape
+    w = weights.float()
+    w = w / w.sum().clamp_min(1e-12)
 
-    Processes spatial tokens in chunks to keep peak RAM tiny even for 3072-d residuals.
+    # Compute weighted spatial mean [T, 1, C] in chunks to keep RAM tiny
+    spatial_mean = torch.zeros((t_steps, 1, channels), dtype=torch.float32)
+    for start in range(0, seq_len, chunk_tokens):
+        end = min(start + chunk_tokens, seq_len)
+        blk = seq[:, start:end, :].float()
+        spatial_mean += (blk * w[start:end][None, :, None]).sum(dim=1, keepdim=True)
+
+    gram = np.zeros((t_steps, t_steps), dtype=np.float64)
+    for start in range(0, seq_len, chunk_tokens):
+        end = min(start + chunk_tokens, seq_len)
+        blk = seq[:, start:end, :].float() - spatial_mean
+        w_sqrt = w[start:end].sqrt()[None, :, None]
+        flat = (blk * w_sqrt).reshape(t_steps, -1).to(torch.float64)
+        gram += (flat @ flat.T).numpy()
+
+    gram /= float(max(channels, 1))
+    return 0.5 * (gram + gram.T)
+
+
+def uncentered_weighted_gram(
+    seq: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    chunk_tokens: int = 256,
+) -> np.ndarray:
+    """
+    Compute the raw uncentered weighted second-moment Gram matrix:
+        Q_{ij} = (1 / C) * sum_s w_s * <z(i, s), z(j, s)>
+
+    For M5 two-sided Kriging g*_{k|a,b} = (Q_{kb} - Q_{ka} - Q_{ab} + Q_{aa}) / (Q_{bb} - 2 Q_{ab} + Q_{aa}),
+    using raw Q_{ij} is algebraically exact for minimizing E[||(z_k - z_a) - g (z_b - z_a)||^2]
+    while preserving global DC evolution and never interfering with PVR's covariance kernel.
     """
     t_steps, seq_len, channels = seq.shape
     w = weights.float()
@@ -117,8 +153,7 @@ def temporal_weighted_gram(
 
     for start in range(0, seq_len, chunk_tokens):
         end = min(start + chunk_tokens, seq_len)
-        blk = seq[:, start:end, :].float()  # [T, chunk, C]
-        blk = blk - blk.mean(dim=0, keepdim=True)
+        blk = seq[:, start:end, :].float()
         w_sqrt = w[start:end].sqrt()[None, :, None]
         flat = (blk * w_sqrt).reshape(t_steps, -1).to(torch.float64)
         gram += (flat @ flat.T).numpy()
@@ -300,16 +335,16 @@ class _CalibrationRecorder(BaseAdapter):
 
         w_unif = torch.ones(seq_len, dtype=torch.float32)
 
-        k_edit = temporal_weighted_gram(u, w_edit)
-        k_bg = temporal_weighted_gram(u, w_bg)
-        k_full = temporal_weighted_gram(u, w_unif)
+        k_edit = spatial_weighted_gram(u, w_edit)
+        k_bg = spatial_weighted_gram(u, w_bg)
+        k_full = spatial_weighted_gram(u, w_unif)
 
         has_res = len(self._residuals_traj) == len(self._velocities)
         if has_res:
             r_seq = torch.stack([r[0] for r in self._residuals_traj], dim=0)  # [T, S, 3072] bf16
-            k_res_edit = temporal_weighted_gram(r_seq, w_edit)
-            k_res_bg = temporal_weighted_gram(r_seq, w_bg)
-            k_res_full = temporal_weighted_gram(r_seq, w_unif)
+            k_res_edit = uncentered_weighted_gram(r_seq, w_edit)
+            k_res_bg = uncentered_weighted_gram(r_seq, w_bg)
+            k_res_full = uncentered_weighted_gram(r_seq, w_unif)
             del r_seq
         else:
             k_res_edit = k_res_bg = k_res_full = None
@@ -526,7 +561,7 @@ def main() -> None:
             "sample_ids": [str(r["sample_id"]) for r in samples],
             "power_exp": args.power_exp,
             "edit_bg_floor": args.edit_bg_floor,
-            "centering": "temporal_mean",
+            "centering": "pvr_spatial_mean__kriging_uncentered_res",
             "has_residual_kernels": recorder.kernel_res_edit_sum is not None,
         }
     )
