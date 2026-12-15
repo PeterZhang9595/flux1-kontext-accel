@@ -33,6 +33,7 @@ from src.methods.slh.core import (
     SeaFilter,
     align_reference_latents,
     compute_edit_weights,
+    compute_salience_from_clean,
     weighted_relative_l1,
 )
 from src.methods.slh.pvr import PVRProfile
@@ -283,15 +284,11 @@ class _CalibrationRecorder(BaseAdapter):
         seq_len = u.shape[1]
 
         if self._final_latents is not None and self._ref_latents is not None:
-            x0 = self._final_latents[0]  # [S, C]
             ref_aligned = align_reference_latents(
                 self._ref_latents.detach().float().cpu(), self._target_grid, self._ref_grid
             )
             if ref_aligned is not None:
-                ref = ref_aligned[0]
-                diff = (x0 - ref).norm(dim=-1)  # [S]
-                scale = torch.quantile(diff, 0.95).clamp_min(1e-6)
-                salience = (diff / scale).clamp(0.0, 1.0)
+                salience = compute_salience_from_clean(self._final_latents, ref_aligned)[0, :, 0]  # [S]
                 w_edit = salience + self.edit_bg_floor
                 w_bg = (1.0 - salience) + 0.05
             else:
@@ -428,6 +425,9 @@ def _run_tweedie_probe(
                 )
             )
             if sal is not None:
+                bg_frac = float((sal < 0.25).float().mean().item())
+                edit_frac = float((sal >= 0.50).float().mean().item())
+                stats.setdefault("sal_fracs", []).append((bg_frac, edit_frac))
                 for name, mask in (("bg", (sal < 0.25).float()), ("edit", (sal >= 0.50).float())):
                     if float(mask.sum().item()) > 10:
                         a = du_true * mask
@@ -465,6 +465,10 @@ def _run_tweedie_probe(
             f"[Tweedie Probe] {region:4s} ({len(rows)} anchors): "
             f"mean_cos={mean_cos:+.4f}, mean_alpha*={mean_alpha:+.4f}, median_alpha*={med_alpha:+.4f}"
         )
+    if stats.get("sal_fracs"):
+        mean_bg_f = float(np.mean([x[0] for x in stats["sal_fracs"]]))
+        mean_ed_f = float(np.mean([x[1] for x in stats["sal_fracs"]]))
+        print(f"[Tweedie Probe] salience coverage: mean_bg_frac(<0.25)={mean_bg_f:.2%}, mean_edit_frac(>=0.50)={mean_ed_f:.2%}")
 
 
 def main() -> None:

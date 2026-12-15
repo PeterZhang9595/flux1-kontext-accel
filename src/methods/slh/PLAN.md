@@ -92,7 +92,7 @@
 - **零 NFE 修正公式（纯 GPU 无同步保护）**：
   $$\alpha(h, w) = \big(1 - S(h, w)\big)\,\alpha_{\text{bg}} + S(h, w)\,\alpha_{\text{edit}}, \qquad \Delta u_b = \frac{\alpha(h, w)}{\max(\sigma_b, \sigma_{\min})}\,(\hat{x}_b - \tilde{x}_b)$$
   $$\hat{u}_b^{\text{recal}} = \bar{u}_b + \min\!\left(1,\; \frac{\rho_{\max}\,\|\bar{u}_b\|_2}{\|\Delta u_b\|_2}\right)\Delta u_b$$
-  默认 $\alpha_{\text{bg}} = 0.50,\; \alpha_{\text{edit}} = 0.15,\; \sigma_{\min} = 0.15,\; \rho_{\max} = 0.25$；同时在 [`calibrate.py`](calibrate.py) 内置 `--probe-tweedie` 2 图诊断工具，可直接实测背景与编辑区的真实余弦对齐度与最小二乘最优 $\alpha^\star$。
+  默认 $\alpha_{\text{bg}} = 0.75,\; \alpha_{\text{edit}} = 0.0,\; \sigma_{\min} = 0.15,\; \rho_{\max} = 0.25$（由 `--probe-tweedie` 实证确立：局部编辑静止背景上 $\cos = +0.689,\; \alpha^\star = +0.959$，而全图重绘/编辑区 $\cos = +0.160,\; \alpha^\star = -0.218$）；编辑显著图采用绝对余弦失配度 $S(h,w) = \text{clip}\big(\frac{1-\cos(\hat{x}_0, x_{\text{ref}})-0.08}{0.37},\, 0,\, 1\big)$，在 64 维潜空间内二阶抑制背景估计底噪并自然区分局部静止背景（$S \approx 0$）与全图重绘（$S \approx 1$）。
 
 ### M5. `Kriging-Gain`：基于离线双区域误差协方差核的闭式 MMSE 平滑增益
 - **核心洞察**：原版 PoSTCache 估算协方差核 $K$ 用于 PVR 选点，却在平滑阶段扔掉 $K$ 退回拍脑袋步号线性权重 $(k-a)/(b-a)$。

@@ -39,8 +39,8 @@ method:
     use_residual_smooth: true       # M3 (Res-PoST): 3072-d DiT residual-space interpolation + closed-loop AdaLN reintegration
     residual_use_sigma_progress: true
     use_tweedie_recal: true         # M4 (Tweedie-Recal): zero-NFE Flow-Matching Jacobian anchor velocity recalibration
-    tweedie_alpha_bg: 0.50          # Stronger correction on background tokens (x_0 pinned to x_ref)
-    tweedie_alpha_edit: 0.15        # Conservative correction on edited foreground tokens
+    tweedie_alpha_bg: 0.75          # Empirically validated on local static bg (probe: cos=+0.69, alpha*=+0.96 -> safe 0.75)
+    tweedie_alpha_edit: 0.0         # Disabled on edited/global regions (probe: cos=+0.16, mean_alpha*=-0.22 -> zero harm)
     tweedie_sigma_min: 0.15         # Floor on sigma_b to prevent late-step 1/sigma noise amplification
     tweedie_max_ratio: 0.25         # GPU-only relative L2 norm guard ||delta_u|| <= 0.25 * ||u_bar_b||
     use_kriging_gain: true          # M5 (Kriging-Gain): dual-region MMSE smoothing gains from calibrated covariance kernels

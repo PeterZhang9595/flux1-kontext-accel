@@ -97,6 +97,30 @@ def align_reference_latents(
     return ref_2d.flatten(2).transpose(1, 2)
 
 
+def compute_salience_from_clean(
+    x0_hat: torch.Tensor,
+    ref_aligned: torch.Tensor,
+    cos_min: float = 0.08,
+    cos_max: float = 0.45,
+) -> torch.Tensor:
+    """
+    Compute absolute edit salience S(h, w) in [0, 1] with shape [B, H*W, 1] float32 via
+    reference cosine dissimilarity d_cos = 1 - cos(x0_hat, x_ref).
+
+    Why cosine dissimilarity instead of within-image L2 / q95:
+    - In 64-d packed latent space, small background estimation noise r = ||e|| / ||x_ref||
+      is quadratically suppressed (1 - cos ~ 0.5 * r^2), preventing background from getting
+      pushed above 0.50.
+    - Absolute scale naturally separates static local background (S ~ 0) from both local
+      edited objects and global/character redraws (S ~ 1).
+    """
+    cos_sim = F.cosine_similarity(x0_hat.float(), ref_aligned.float(), dim=-1, eps=1e-6)
+    d_cos = (1.0 - cos_sim).clamp_min(0.0)
+    span = max(float(cos_max) - float(cos_min), 1e-6)
+    salience = ((d_cos - float(cos_min)) / span).clamp(0.0, 1.0)
+    return salience.unsqueeze(-1)  # [B, H*W, 1]
+
+
 def compute_edit_salience(
     latents: torch.Tensor,
     velocity: torch.Tensor,
@@ -104,7 +128,8 @@ def compute_edit_salience(
     reference_latents: torch.Tensor | None,
     target_grid: ImageGrid,
     ref_grid: ImageGrid | None = None,
-    quantile: float = 0.95,
+    cos_min: float = 0.08,
+    cos_max: float = 0.45,
 ) -> torch.Tensor | None:
     """
     Compute continuous normalized edit salience S(h, w) in [0, 1] with shape [B, H*W, 1] float32
@@ -116,11 +141,7 @@ def compute_edit_salience(
     ref = align_reference_latents(reference_latents, target_grid, ref_grid)
     if ref is None:
         return None
-
-    diff = (x0_hat - ref).norm(dim=-1)  # [B, H*W]
-    scale = torch.quantile(diff, quantile, dim=-1, keepdim=True).clamp_min(1e-6)
-    salience = (diff / scale).clamp(0.0, 1.0)
-    return salience.unsqueeze(-1)  # [B, H*W, 1]
+    return compute_salience_from_clean(x0_hat, ref, cos_min=cos_min, cos_max=cos_max)
 
 
 def salience_to_spatial_weights(
@@ -143,11 +164,12 @@ def compute_edit_weights(
     target_grid: ImageGrid,
     ref_grid: ImageGrid | None = None,
     bg_floor: float = 0.30,
-    quantile: float = 0.95,
+    cos_min: float = 0.08,
+    cos_max: float = 0.45,
 ) -> torch.Tensor | None:
     """Convenience wrapper returning [B, 1, H, W] edit-salience spatial weights."""
     salience = compute_edit_salience(
-        latents, velocity, sigma, reference_latents, target_grid, ref_grid, quantile=quantile
+        latents, velocity, sigma, reference_latents, target_grid, ref_grid, cos_min=cos_min, cos_max=cos_max
     )
     return salience_to_spatial_weights(salience, target_grid, bg_floor=bg_floor)
 
