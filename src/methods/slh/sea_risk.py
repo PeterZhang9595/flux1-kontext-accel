@@ -10,7 +10,8 @@ import torch.nn.functional as F
 from .core import ImageGrid
 
 REGIONS = ("full", "edit", "bg")
-MODES = ("raw", "global", "asymmetric", "hybrid")
+DEFAULT_MODES = ("raw", "global", "asymmetric", "hybrid")
+MODES = (*DEFAULT_MODES, "blend")
 
 
 def align_reference(ctx, grid):
@@ -41,7 +42,7 @@ class Risk:
     """All predictions use only completed intervals of this image."""
 
     def __init__(self, mode, ema=0.5, loss_ema=0.5, min_mass=0.05):
-        if mode not in MODES[1:] or not (0 < ema <= 1 and 0 < loss_ema <= 1 and 0 < min_mass < 0.5):
+        if mode not in DEFAULT_MODES[1:] or not (0 < ema <= 1 and 0 < loss_ema <= 1 and 0 < min_mass < 0.5):
             raise ValueError("Invalid SEA mode, EMA or region mass.")
         self.mode, self.ema, self.loss_ema, self.min_mass = mode, ema, loss_ema, min_mass
         self.gains = {}
@@ -89,6 +90,28 @@ class Risk:
                 self.gains[key] = old + self.ema * (gain - old)
 
 
+class BlendedRisk(Risk):
+    """Keep Hybrid's causal estimator, but retain the original SEA distance in the decision."""
+
+    def __init__(self, ema, loss_ema, min_mass, beta, raw_scale, hybrid_scale):
+        super().__init__("hybrid", ema, loss_ema, min_mass)
+        if not 0 <= beta <= 1 or not all(math.isfinite(v) and v > 0 for v in (raw_scale, hybrid_scale)):
+            raise ValueError("Blend needs beta in [0,1] and positive SEA and Hybrid scales.")
+        self.beta = beta
+        self.raw_scale = raw_scale
+        self.hybrid_scale = hybrid_scale
+
+    def score(self, distance, mass):
+        if self.beta == 0:
+            return distance["full"] / self.raw_scale
+        prediction = super().score(distance, mass)
+        if prediction is None:
+            return None  # Until the first observed gain, keep the logged SEA cold start.
+        return (1 - self.beta) * distance[
+            "full"
+        ] / self.raw_scale + self.beta * prediction / self.hybrid_scale
+
+
 def distances(current, reference, weights):
     """Compute global and optional regional ratios with one channel reduction."""
     diff = (current.float() - reference.float()).abs().mean(dim=-1)
@@ -102,12 +125,20 @@ def distances(current, reference, weights):
 class SeaController:
     def __init__(self, ctx, grid, params):
         mode = params["sea_mode"]
-        self.risk = Risk(
-            mode,
+        settings = (
             float(params.get("sea_ema", 0.5)),
             float(params.get("sea_loss_ema", 0.5)),
             float(params.get("sea_min_mass", 0.05)),
         )
+        if mode == "blend":
+            self.risk = BlendedRisk(
+                *settings,
+                float(params.get("sea_beta", 0.5)),
+                float(params.get("sea_raw_scale") or 0),
+                float(params.get("sea_hybrid_scale") or 0),
+            )
+        else:
+            self.risk = Risk(mode, *settings)
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
         if ctx.latents.shape[0] != 1 or ctx.do_true_cfg:

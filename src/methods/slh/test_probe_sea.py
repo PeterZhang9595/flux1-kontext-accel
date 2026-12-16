@@ -5,7 +5,7 @@ import unittest
 from .compare_sea import replay
 from .probe_sea import forecast, spearman, summarize
 from .run_sea import estimate, increments, plan
-from .sea_risk import Risk
+from .sea_risk import BlendedRisk, Risk
 
 
 def observation(step, scale, refresh=False, mass=0.5, terminal=False):
@@ -113,6 +113,34 @@ class TestSeaRisk(unittest.TestCase):
         self.assertEqual(nfe, 4)
         self.assertEqual(hybrid["threshold"], 0.45)
         self.assertGreater(hybrid["sea_risk_threshold"], 0)
+        for beta, mode in [(0, "raw"), (1, "hybrid")]:
+            self.assertEqual(plan(data, "blend", 4, beta=beta), plan(data, mode, 4))
+        params, nfe = plan(data, "blend", 4)
+        self.assertEqual(nfe, 4)
+        self.assertEqual(params["sea_risk_threshold"], 1.0)
+        self.assertEqual(params["threshold"], data["threshold"])
+        risk = BlendedRisk(
+            0.5, 0.5, 0.05, params["sea_beta"], params["sea_raw_scale"], params["sea_hybrid_scale"]
+        )
+        forced, changes = increments(rows, risk)
+        self.assertEqual(forced, 3)
+        self.assertLess(changes[0], 1)
+        self.assertGreaterEqual(sum(changes), 1)
+        self.assertLess(changes[-1], 1)
+
+    def test_blend_normalizes_both_scores_and_preserves_hybrid_selection(self):
+        d = dict(full=1.0, edit=1.0, bg=1.0)
+        error = dict(full=2.0, edit=4.0, bg=1.0)
+        risk = BlendedRisk(0.5, 0.5, 0.05, beta=0.25, raw_scale=2, hybrid_scale=4)
+        self.assertIsNone(risk.score(d, 0.5))
+        risk.observe(d, error, 0.5)
+        self.assertAlmostEqual(risk.score(d, 0.5), 0.75 / 2 + 0.25 * 3 / 4)
+        risk.observe(d, error, 0.5)
+        self.assertTrue(risk.local_bg)
+        self.assertAlmostEqual(risk.score(d, 0.5), 0.75 / 2 + 0.25 * 2.5 / 4)
+        self.assertAlmostEqual(risk.score(d, 0.99), 0.75 / 2 + 0.25 * 2 / 4)
+        with self.assertRaises(ValueError):
+            BlendedRisk(0.5, 0.5, 0.05, beta=1.1, raw_scale=2, hybrid_scale=4)
 
     def test_selector_uses_previous_gain_and_resets(self):
         d = dict(full=1.0, edit=1.0, bg=1.0)

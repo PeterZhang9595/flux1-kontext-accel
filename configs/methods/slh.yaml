@@ -30,8 +30,12 @@ method:
     threshold: 0.45
     power_exp: 2.0
     # variant=seacache only. Raw uses threshold throughout, others use it for cold start.
-    sea_mode: raw  # raw | global | asymmetric | hybrid
-    sea_risk_threshold: null  # set per calibrated mode, in predicted relative velocity error units
+    sea_mode: raw  # raw | global | asymmetric | hybrid | blend
+    sea_risk_threshold: null  # relative velocity error, or 1 for normalized blend
+    # run_sea fits both scales on the held-out probe for the requested mean NFE.
+    sea_beta: 0.5  # Hybrid weight in blend; raw SEA has weight 1 - beta
+    sea_raw_scale: null
+    sea_hybrid_scale: null
     sea_ema: 0.5
     sea_loss_ema: 0.5
     sea_min_mass: 0.05

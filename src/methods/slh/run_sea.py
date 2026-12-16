@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-from .sea_risk import MODES, Risk
+from .sea_risk import DEFAULT_MODES, MODES, BlendedRisk, Risk
 
 BASE = Path("experiments/20261207_011912__baseline__50steps__kontext_bench__smoketest")
 
@@ -40,12 +40,17 @@ def increments(rows, risk):
     return forced, changes
 
 
-def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None):
+def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None):
     # Approximate the new clock with additive increments on the old trajectory.
     # A real new refresh changes the mask, state and gains, so always report actual NFE.
-    traces = [
-        increments(s["rows"], None if mode == "raw" else Risk(mode, ema, loss_ema, min_mass)) for s in samples
-    ]
+    def new_risk():
+        if mode == "raw":
+            return None
+        if mode == "blend":
+            return BlendedRisk(ema, loss_ema, min_mass, *blend)
+        return Risk(mode, ema, loss_ema, min_mass)
+
+    traces = [increments(s["rows"], new_risk()) for s in samples]
     target = sum(len(s["anchors"]) for s in samples) if target_nfe is None else target_nfe * len(samples)
 
     def count(threshold):
@@ -82,14 +87,29 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None):
     return threshold, closest / len(samples)
 
 
-def plan(data, mode, target=None, offset=0.0):
+def plan(data, mode, target=None, offset=0.0, beta=0.5):
     samples = data["samples"]
+    # Use the original implementations at the endpoints, including raw SEA's cost.
+    if mode == "blend" and beta in (0, 1):
+        mode = "raw" if beta == 0 else "hybrid"
     params = dict(variant="seacache", sea_mode=mode, threshold=data["threshold"], power_exp=data["power_exp"])
     if mode == "raw" and target is None:
         return params, mean(len(s["anchors"]) for s in samples)
-    threshold, approx = estimate(
-        samples, mode, data["ema"], 0.5, data["min_mass"], None if target is None else target + offset
-    )
+    budget = None if target is None else target + offset
+    settings = (data["ema"], 0.5, data["min_mass"], budget)
+    blend = None
+    if mode == "blend":
+        raw_scale, _ = estimate(samples, "raw", *settings)
+        hybrid_scale, _ = estimate(samples, "hybrid", *settings)
+        blend = (beta, raw_scale, hybrid_scale)
+    threshold, approx = estimate(samples, mode, *settings, blend=blend)
+    if blend is not None:
+        # Matching each clock separately does not guarantee a matching blended count.
+        # Absorb the joint cutoff into both scales, preserving their relative weight.
+        params.update(
+            sea_beta=beta, sea_raw_scale=raw_scale * threshold, sea_hybrid_scale=hybrid_scale * threshold
+        )
+        threshold = 1.0
     if mode == "raw":
         params["threshold"] = threshold
     else:
@@ -101,6 +121,9 @@ def plan(data, mode, target=None, offset=0.0):
 
 def run(mode, params, baseline, reference, target=None):
     tag = f"sea_{mode}_v1" if target is None else f"sea_{mode}_nfe{target}"
+    if mode == "blend":
+        beta = params.get("sea_beta", float(params["sea_mode"] == "hybrid"))
+        tag += "_b" + str(beta).replace(".", "p")
     pattern = f"*__slh__{tag}__kontext_bench__smoketest"
     root = Path("experiments")
     before = set(root.glob(pattern))
@@ -130,21 +153,39 @@ def run(mode, params, baseline, reference, target=None):
         check=True,
     )
 
+    return read_result(folder, mode, target, baseline, reference, params["sea_mode"])
+
+
+def read_result(folder, mode, target, baseline, reference, expected_mode):
+    summary = json.loads((folder / "metrics.json").read_text(encoding="utf8"))
+    if summary.get("baseline_exp_id") != baseline.name:
+        raise ValueError(f"{folder} was evaluated against a different baseline.")
+
     def read(name):
         lines = (folder / name).read_text(encoding="utf8").splitlines()
         return {r["sample_id"]: r for r in map(json.loads, lines)}
 
     perf = read("per_sample_perf.jsonl")
     quality = read("per_sample_metrics.jsonl")
-    if set(perf) != set(reference) or any(
-        (row["seed"], row["height"], row["width"], row["num_inference_steps"])
-        != (reference[k]["seed"], reference[k]["height"], reference[k]["width"], 50)
-        for k, row in perf.items()
+    if (
+        set(perf) != set(reference)
+        or set(quality) != set(reference)
+        or any(
+            (row["seed"], row["height"], row["width"], row["num_inference_steps"])
+            != (reference[k]["seed"], reference[k]["height"], reference[k]["width"], 50)
+            for k, row in perf.items()
+        )
     ):
         raise ValueError("Smoketest and reference have different samples, seeds, resolution or steps.")
     anchors = {k: r["method_metrics"]["refresh_steps"] for k, r in perf.items()}
-    if any(r["method_metrics"]["smoothed_steps"] for r in perf.values()):
-        raise ValueError("Unexpected smoothing in a SeaCache run.")
+    for row in perf.values():
+        metrics = row["method_metrics"]
+        if (
+            metrics["smoothed_steps"]
+            or metrics["variant"] != "seacache"
+            or metrics["sea_mode"] != expected_mode
+        ):
+            raise ValueError(f"Expected {expected_mode} without smoothing in {folder}.")
     return dict(
         mode=mode,
         target=target,
@@ -153,16 +194,60 @@ def run(mode, params, baseline, reference, target=None):
         total_ms=mean(r["timings_ms"]["total_ms"] for r in perf.values()),
         bg_local=sum(r["method_metrics"].get("sea_local_bg_steps", 0) for r in perf.values()),
         anchors=anchors,
+        quality=quality,
         lpips={k: quality[k]["lpips"] for k in perf},
         psnr=mean(quality[k]["psnr"] for k in perf),
         ssim=mean(quality[k]["ssim"] for k in perf),
     )
 
 
+def compare_raw(raw, candidate):
+    def gap(steps):
+        return max(b - a for a, b in zip(steps, steps[1:]))
+
+    rows = []
+    for sid, old in raw["quality"].items():
+        new = candidate["quality"][sid]
+        before, after = raw["anchors"][sid], candidate["anchors"][sid]
+        rows.append(
+            (
+                new["lpips"] - old["lpips"],
+                sid,
+                len(before),
+                len(after),
+                gap(before),
+                gap(after),
+                new["ssim"] - old["ssim"],
+                new["psnr"] - old["psnr"],
+            )
+        )
+    print(f"\n{candidate['mode']} target={candidate['target']} vs {raw['mode']} (candidate minus raw)")
+    print("sample        NFE old/new  gap old/new    dLPIPS    dSSIM    dPSNR")
+    for dl, sid, n0, n1, g0, g1, ds, dp in sorted(rows, reverse=True):
+        print(f"{sid:<13} {n0:4}/{n1:<4}    {g0:3}/{g1:<3}   {dl:+9.5f} {ds:+8.5f} {dp:+8.3f}")
+    print(
+        f"NFE saved={raw['nfe'] - candidate['nfe']:+.2f} "
+        f"total time={candidate['total_ms']/raw['total_ms'] - 1:+.2%} "
+        f"denoise time={candidate['denoise_ms']/raw['denoise_ms'] - 1:+.2%} "
+        f"dLPIPS={mean(row[0] for row in rows):+.5f} "
+        f"dSSIM={candidate['ssim'] - raw['ssim']:+.5f} dPSNR={candidate['psnr'] - raw['psnr']:+.3f} "
+        f"LPIPS wins={sum(row[0] < 0 for row in rows)}/{len(rows)}"
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trace", type=Path)
-    p.add_argument("--modes", choices=MODES, nargs="+", default=MODES)
+    p.add_argument("--modes", choices=MODES, nargs="+", default=DEFAULT_MODES)
+    p.add_argument(
+        "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
+    )
+    p.add_argument(
+        "--compare-raw",
+        nargs="+",
+        metavar="TAG",
+        help="Compare to previous raw SEA runs without rerunning them.",
+    )
     p.add_argument("--targets", type=int, nargs="+", help="Target mean full forwards, e.g. 15 14.")
     p.add_argument(
         "--proxy-offset",
@@ -174,6 +259,8 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if not 0 <= args.beta <= 1:
+        p.error("--beta must be in [0,1].")
     offsets = {}
     for item in args.proxy_offset:
         mode, _, value = item.partition("=")
@@ -197,6 +284,7 @@ def main():
     if args.run and not (args.baseline_dir / "records.jsonl").is_file():
         p.error("Supply --baseline-dir for the 50-step Kontext smoketest.")
     samples = data["samples"]
+    comparisons = []
     if args.run:
         records = (args.baseline_dir / "records.jsonl").read_text(encoding="utf8").splitlines()
         ref = {r["sample_id"]: r for r in map(json.loads, records)}
@@ -206,10 +294,17 @@ def main():
             or any(s["sample_id"] in ref for s in samples)
         ):
             p.error("Expected 10 disjoint 50-step reference samples.")
+        for tag in dict.fromkeys(args.compare_raw or []):
+            folders = sorted(Path("experiments").glob(f"*__slh__{tag}__kontext_bench__smoketest"))
+            folder = next((d for d in reversed(folders) if (d / "metrics.json").is_file()), None)
+            if folder is None:
+                p.error(f"No evaluated SeaCache run for tag {tag}.")
+            print(f"Reusing {folder}", flush=True)
+            comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, "raw"))
     plans = {}
     for target in dict.fromkeys(args.targets or [None]):
         for mode in dict.fromkeys(args.modes):
-            params, approx = plan(data, mode, target, offsets.get(mode, 0.0))
+            params, approx = plan(data, mode, target, offsets.get(mode, 0.0), args.beta)
             plans[target, mode] = params
             print(
                 f"{mode} target={target or 'original'}: proxy NFE={approx:.2f}, params={params}", flush=True
@@ -221,13 +316,16 @@ def main():
         r = run(mode, params, args.baseline_dir, ref, target)
         results.append(r)
         print(f"Completed {mode} target={target or 'original'} actual NFE={r['nfe']:.2f}", flush=True)
-    print("mode         target   NFE  denoise_ms   total_ms   PSNR    SSIM    LPIPS  local_bg_decisions")
-    for r in results:
+    print("mode            target   NFE  denoise_ms   total_ms   PSNR    SSIM    LPIPS  local_bg_decisions")
+    for r in comparisons + results:
         print(
-            f"{r['mode']:<12} {r['target'] or '-':>6} {r['nfe']:5.2f} {r['denoise_ms']:11.1f} "
+            f"{r['mode']:<15} {r['target'] or '-':>6} {r['nfe']:5.2f} {r['denoise_ms']:11.1f} "
             f"{r['total_ms']:10.1f} {r['psnr']:6.2f} "
             f"{r['ssim']:7.4f} {mean(r['lpips'].values()):8.5f} {r['bg_local']:5d}"
         )
+    for r in results:
+        for raw in comparisons:
+            compare_raw(raw, r)
     for a, b in zip(results, results[1:]):
         if a["target"] != b["target"]:
             continue
