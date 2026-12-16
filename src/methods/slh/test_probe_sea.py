@@ -4,7 +4,7 @@ import unittest
 
 from .compare_sea import replay
 from .probe_sea import forecast, spearman, summarize
-from .run_sea import estimate, increments
+from .run_sea import estimate, increments, plan
 from .sea_risk import Risk
 
 
@@ -81,6 +81,39 @@ class TestSeaProbe(unittest.TestCase):
 
 
 class TestSeaRisk(unittest.TestCase):
+    def test_raw_clock_reconstructs_changes_across_anchor_resets(self):
+        rows = [
+            observation(2, 1),
+            observation(3, 1, True),
+            observation(4, 1),
+            observation(5, 1, True, terminal=True),
+        ]
+        rows[1]["distance"]["full"] = 1.0
+        for row in rows:
+            del row["error"]
+        self.assertEqual(increments(rows, None), (2, [0.5, 0.5, 0.5]))
+
+    def test_target_changes_the_correct_threshold(self):
+        rows = [observation(i, 2, True) for i in range(2, 7)]
+        rows[-1]["terminal"] = True
+        data = dict(
+            samples=[dict(rows=rows, anchors=list(range(1, 7)))],
+            threshold=0.45,
+            power_exp=2.0,
+            ema=0.5,
+            min_mass=0.05,
+        )
+        original, _ = plan(data, "raw")
+        self.assertEqual(original["threshold"], 0.45)
+        raw, nfe = plan(data, "raw", 4)
+        self.assertEqual(nfe, 4)
+        self.assertGreater(raw["threshold"], 0.5)
+        self.assertNotIn("sea_risk_threshold", raw)
+        hybrid, nfe = plan(data, "hybrid", 3, offset=1.0)
+        self.assertEqual(nfe, 4)
+        self.assertEqual(hybrid["threshold"], 0.45)
+        self.assertGreater(hybrid["sea_risk_threshold"], 0)
+
     def test_selector_uses_previous_gain_and_resets(self):
         d = dict(full=1.0, edit=1.0, bg=1.0)
         error = dict(full=2.0, edit=4.0, bg=1.0)
