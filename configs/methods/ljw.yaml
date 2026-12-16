@@ -1,16 +1,33 @@
-# ljw 个人加速方法配置（自动继承 ../baseline.yaml 的所有未覆盖基准参数）
 _base_: "../baseline.yaml"
 
 experiment_name: "ljw"
 
 pipeline:
-  num_inference_steps: 25          # TADA 的主要加速来源：25 步 ≈ baseline 50 步画质
+  num_inference_steps: 25
 
 method:
-  name: "ljw"                      # 自动加载 src/methods/ljw/adapter.py 中的 Adapter
+  name: "ljw"
   params:
-    nd: 2                          # 增广变量数 N
-    k: 1.0                         # 最后一个变量初始标准差
-    solver_order: 3                # DEIS 多步阶数（2 更稳但加速少，3 为论文默认）
-    flow_shift: 3.0                # 固定 shift；TADA scheduler 不支持 baseline 的动态 mu
-    benchmark: 1                   # 1=从当前 latents 反推 _Xs（deterministic），0=需 generator（暂未启用）
+    # ---- TADA ----
+    nd: 2
+    k: 1.0
+    solver_order: 3
+    flow_shift: 3.0
+    benchmark: 1
+
+    # ---- TGATE strategy ----
+    # full        : 仅 double-stream 后段缓存（当前默认，兼容旧实验）
+    # layered     : double-stream 后段缓存 + single-stream 前段按间隔缓存（更忠实论文）
+    # single_only : 仅 single-stream 前段按间隔缓存（最保守）
+    # double_only : 等价于 full
+    # disabled    : 只跑 TADA
+    strategy: "full"
+
+    # full / double_only / layered 的 double-stream 参数
+    gate_step: 12
+
+    # layered 参数（ds_gate_step 缺省回退到 gate_step）
+    ds_gate_step: 12
+    ss_warmup: 2
+    ss_interval: 2
+    ss_gate_step: 12
