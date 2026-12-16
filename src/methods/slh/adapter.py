@@ -289,6 +289,8 @@ class Adapter(BaseAdapter):
                     sea_split_steps=self.controller.split_steps,
                     sea_local_bg_steps=self.controller.local_bg_steps,
                 )
+                if self.params.get("sea_cap_gamma") is not None:
+                    result["sea_cap_gamma"] = float(self.params["sea_cap_gamma"])
         if self.feedback is not None:
             result.update(projection_mode=self.projection_mode, projection=self.feedback.metrics())
         if self.variant in ("idea2", "idea4"):

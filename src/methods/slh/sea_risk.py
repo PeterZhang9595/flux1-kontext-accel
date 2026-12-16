@@ -93,23 +93,29 @@ class Risk:
 class BlendedRisk(Risk):
     """Keep Hybrid's causal estimator, but retain the original SEA distance in the decision."""
 
-    def __init__(self, ema, loss_ema, min_mass, beta, raw_scale, hybrid_scale):
+    def __init__(self, ema, loss_ema, min_mass, beta, raw_scale, hybrid_scale, cap=None):
         super().__init__("hybrid", ema, loss_ema, min_mass)
         if not 0 <= beta <= 1 or not all(math.isfinite(v) and v > 0 for v in (raw_scale, hybrid_scale)):
             raise ValueError("Blend needs beta in [0,1] and positive SEA and Hybrid scales.")
+        if cap is not None and (not math.isfinite(cap) or cap < 1):
+            raise ValueError("Blend cap must be a finite gamma >= 1.")
         self.beta = beta
         self.raw_scale = raw_scale
         self.hybrid_scale = hybrid_scale
+        self.cap = cap
 
     def score(self, distance, mass):
+        raw = distance["full"] / self.raw_scale
         if self.beta == 0:
-            return distance["full"] / self.raw_scale
+            return raw
         prediction = super().score(distance, mass)
         if prediction is None:
             return None  # Until the first observed gain, keep the logged SEA cold start.
-        return (1 - self.beta) * distance[
-            "full"
-        ] / self.raw_scale + self.beta * prediction / self.hybrid_scale
+        hybrid = prediction / self.hybrid_scale
+        blended = (1 - self.beta) * raw + self.beta * hybrid
+        if self.cap is None:
+            return blended
+        return max(blended, raw / self.cap, hybrid / self.cap)
 
 
 def distances(current, reference, weights):
@@ -130,14 +136,19 @@ class SeaController:
             float(params.get("sea_loss_ema", 0.5)),
             float(params.get("sea_min_mass", 0.05)),
         )
+        cap = params.get("sea_cap_gamma")
+        cap = None if cap is None else float(cap)
         if mode == "blend":
             self.risk = BlendedRisk(
                 *settings,
                 float(params.get("sea_beta", 0.5)),
                 float(params.get("sea_raw_scale") or 0),
                 float(params.get("sea_hybrid_scale") or 0),
+                cap=cap,
             )
         else:
+            if cap is not None:
+                raise ValueError("sea_cap_gamma only applies to sea_mode=blend.")
             self.risk = Risk(mode, *settings)
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])

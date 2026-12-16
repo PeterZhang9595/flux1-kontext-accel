@@ -39,3 +39,5 @@ method:
     sea_ema: 0.5
     sea_loss_ema: 0.5
     sea_min_mass: 0.05
+    # Blend only. If set (>=1), refresh when normalized SEA or Hybrid score reaches it.
+    sea_cap_gamma: null

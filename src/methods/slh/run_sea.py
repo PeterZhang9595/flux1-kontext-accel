@@ -87,8 +87,12 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
     return threshold, closest / len(samples)
 
 
-def plan(data, mode, target=None, offset=0.0, beta=0.5):
+def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None):
     samples = data["samples"]
+    if cap is not None and (not math.isfinite(cap) or cap < 1):
+        raise ValueError("Cap gamma must be finite and at least 1.")
+    if cap is not None and (mode != "blend" or beta in (0, 1)):
+        raise ValueError("A cap requires blend with 0 < beta < 1.")
     # Use the original implementations at the endpoints, including raw SEA's cost.
     if mode == "blend" and beta in (0, 1):
         mode = "raw" if beta == 0 else "hybrid"
@@ -116,6 +120,10 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5):
         params.update(
             sea_ema=data["ema"], sea_loss_ema=0.5, sea_min_mass=data["min_mass"], sea_risk_threshold=threshold
         )
+    # The cap is layered on frozen Blend calibration. Proxy fitting stays
+    # uncapped, so both scales reproduce the previous round's values.
+    if cap is not None:
+        params["sea_cap_gamma"] = cap
     return params, approx
 
 
@@ -124,6 +132,9 @@ def run(mode, params, baseline, reference, target=None):
     if mode == "blend":
         beta = params.get("sea_beta", float(params["sea_mode"] == "hybrid"))
         tag += "_b" + str(beta).replace(".", "p")
+        cap = params.get("sea_cap_gamma")
+        if cap is not None:
+            tag += "_cap" + str(cap).replace(".", "p")
     pattern = f"*__slh__{tag}__kontext_bench__smoketest"
     root = Path("experiments")
     before = set(root.glob(pattern))
@@ -153,10 +164,12 @@ def run(mode, params, baseline, reference, target=None):
         check=True,
     )
 
-    return read_result(folder, mode, target, baseline, reference, params["sea_mode"])
+    return read_result(
+        folder, mode, target, baseline, reference, params["sea_mode"], params.get("sea_cap_gamma")
+    )
 
 
-def read_result(folder, mode, target, baseline, reference, expected_mode):
+def read_result(folder, mode, target, baseline, reference, expected_mode, expected_cap=None):
     summary = json.loads((folder / "metrics.json").read_text(encoding="utf8"))
     if summary.get("baseline_exp_id") != baseline.name:
         raise ValueError(f"{folder} was evaluated against a different baseline.")
@@ -186,6 +199,8 @@ def read_result(folder, mode, target, baseline, reference, expected_mode):
             or metrics["sea_mode"] != expected_mode
         ):
             raise ValueError(f"Expected {expected_mode} without smoothing in {folder}.")
+        if metrics.get("sea_cap_gamma") != expected_cap:
+            raise ValueError(f"Expected Blend cap {expected_cap} in {folder}.")
     return dict(
         mode=mode,
         target=target,
@@ -243,6 +258,12 @@ def main():
         "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
     )
     p.add_argument(
+        "--cap-gamma",
+        type=float,
+        help="Blend only: refresh when either normalized score reaches gamma (>= 1). "
+        "Proxy calibration stays uncapped, so both scales match the previous Blend run.",
+    )
+    p.add_argument(
         "--compare-raw",
         nargs="+",
         metavar="TAG",
@@ -261,6 +282,13 @@ def main():
     args = p.parse_args()
     if not 0 <= args.beta <= 1:
         p.error("--beta must be in [0,1].")
+    if args.cap_gamma is not None and (
+        not math.isfinite(args.cap_gamma)
+        or args.cap_gamma < 1
+        or set(args.modes) != {"blend"}
+        or not 0 < args.beta < 1
+    ):
+        p.error("--cap-gamma requires --modes blend, 0 < beta < 1 and a finite gamma >= 1.")
     offsets = {}
     for item in args.proxy_offset:
         mode, _, value = item.partition("=")
@@ -304,7 +332,7 @@ def main():
     plans = {}
     for target in dict.fromkeys(args.targets or [None]):
         for mode in dict.fromkeys(args.modes):
-            params, approx = plan(data, mode, target, offsets.get(mode, 0.0), args.beta)
+            params, approx = plan(data, mode, target, offsets.get(mode, 0.0), args.beta, args.cap_gamma)
             plans[target, mode] = params
             print(
                 f"{mode} target={target or 'original'}: proxy NFE={approx:.2f}, params={params}", flush=True

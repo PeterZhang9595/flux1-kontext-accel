@@ -119,6 +119,14 @@ class TestSeaRisk(unittest.TestCase):
         self.assertEqual(nfe, 4)
         self.assertEqual(params["sea_risk_threshold"], 1.0)
         self.assertEqual(params["threshold"], data["threshold"])
+        capped, capped_nfe = plan(data, "blend", 4, cap=1.2)
+        self.assertEqual(capped_nfe, nfe)
+        self.assertEqual(capped.pop("sea_cap_gamma"), 1.2)
+        self.assertEqual(capped, params)
+        with self.assertRaises(ValueError):
+            plan(data, "blend", 4, beta=0, cap=1.2)
+        with self.assertRaises(ValueError):
+            plan(data, "blend", 4, cap=0.99)
         risk = BlendedRisk(
             0.5, 0.5, 0.05, params["sea_beta"], params["sea_raw_scale"], params["sea_hybrid_scale"]
         )
@@ -141,6 +149,21 @@ class TestSeaRisk(unittest.TestCase):
         self.assertAlmostEqual(risk.score(d, 0.99), 0.75 / 2 + 0.25 * 2 / 4)
         with self.assertRaises(ValueError):
             BlendedRisk(0.5, 0.5, 0.05, beta=1.1, raw_scale=2, hybrid_scale=4)
+
+    def test_blend_cap_triggers_on_either_normalized_score(self):
+        d = dict(full=1.0, edit=1.0, bg=1.0)
+        error = dict(full=2.0, edit=4.0, bg=1.0)
+        # mass=0.99 keeps Hybrid global: the observed full gain is 2.
+        for raw_scale, hybrid_scale in ((1 / 1.3, 2 / 0.3), (1 / 0.3, 2 / 1.3)):
+            risk = BlendedRisk(0.5, 0.5, 0.05, 0.5, raw_scale, hybrid_scale, cap=1.2)
+            self.assertIsNone(risk.score(d, 0.99))
+            risk.observe(d, error, 0.99)
+            self.assertAlmostEqual(risk.score(d, 0.99), 1.3 / 1.2)
+            uncapped = BlendedRisk(0.5, 0.5, 0.05, 0.5, raw_scale, hybrid_scale)
+            uncapped.observe(d, error, 0.99)
+            self.assertAlmostEqual(uncapped.score(d, 0.99), 0.8)
+        with self.assertRaises(ValueError):
+            BlendedRisk(0.5, 0.5, 0.05, 0.5, 1, 1, cap=0.99)
 
     def test_selector_uses_previous_gain_and_resets(self):
         d = dict(full=1.0, edit=1.0, bg=1.0)
