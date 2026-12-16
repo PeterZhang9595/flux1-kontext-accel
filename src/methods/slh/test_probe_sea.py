@@ -2,6 +2,7 @@
 
 import unittest
 
+from .compare_sea import replay
 from .probe_sea import forecast, spearman, summarize
 
 
@@ -44,6 +45,27 @@ class TestSeaProbe(unittest.TestCase):
         self.assertEqual(summary["edit"]["scored_skips"], 1)
         self.assertEqual(summary["edit"]["regional_ready_skips"], 0)
         self.assertEqual(summary["full"]["scored_skips"], 1)
+
+    def test_strategy_feedback_only_uses_prior_refresh_errors(self):
+        rows = [
+            observation(2, 2, True),
+            observation(3, 2),
+            observation(4, 2, True),
+            observation(5, 99),
+            observation(6, 2),
+            observation(7, 2, True, 0.99),
+            observation(8, 2, True),
+            observation(9, 2),
+        ]
+        forecast(rows, 0.5, 0.05)
+        edit = list(replay(rows, "edit", 0.5))
+        bg = list(replay(rows, "bg", 0.5))
+        # Regional prediction wins at step 4. The outlier at 5 must not affect 6.
+        self.assertEqual([r[1] for r in edit], [0.5, 1.0, 1.0, 0.5])
+        self.assertEqual([r[2] for r in edit], [False, True, True, False])
+        self.assertEqual(edit[2][0]["select"], edit[2][0]["regional"])
+        self.assertEqual(edit[2][0]["asymmetric"], edit[2][0]["regional"])
+        self.assertEqual(bg[2][0]["asymmetric"], bg[2][0]["shared"])
 
     def test_replay_and_missing_observations(self):
         rows = [observation(2, 2, True), observation(3, 4, True), observation(4, 4)]

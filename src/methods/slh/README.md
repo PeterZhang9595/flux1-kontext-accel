@@ -70,3 +70,11 @@ python scripts/summarize_results.py --dataset kontext_bench --split smoketest
 汇总只评分第一次有效更新后原调度会跳过的步。`full.mae` 比较首次观测固定系数 frozen 与在线更新 global_ema。`edit.mae` 和 `bg.mae` 在同一目标上比较全图预测 global_ema、区域距离乘全图系数 shared、区域距离乘独立系数 regional。区域系数尚未初始化时回退 shared。检查 regional_ready_skips，避免在有效样本极少时下结论。
 
 `ema_mae_reduction` 为 1 减去新旧 MAE 比值，全图比较 global_ema 与 frozen，分区比较 regional 与 shared。正数表示预测误差减少。`images_improved` 按图片分别比较，汇总 MAE 按有效步汇集。距离与误差的秩相关以及相邻刷新系数的秩相关均按图计算后取均值。常量序列或不足三对时不计算秩相关。决定是否继续时也要看各图结果与跳过步样本数。
+
+### 用已有日志比较区域校准策略
+
+在仓库根目录运行 `python src/methods/slh/compare_sea.py`。默认读取 outputs 下按文件名时间戳最新的五图缓存探针日志，检查首行显示的输入路径。也可显式传入原始 JSON 文件路径，支持 teacher 轨迹。可加 `--out outputs/sea_compare.json` 保存各图 MAE，已存在的文件不会被覆盖。
+
+沿用原日志的刷新决策、区域图和两套系数预测。shared 和 regional 是原始对照。asymmetric 对编辑区取 regional、对背景取 shared。half 是等权平均。shrink 按此前刷新点的绝对预测误差 EMA 分配权重，独立预测的权重为 L_shared / (L_shared + L_regional)，无历史或两者都为零时用 0.5。select 采用历史误差较小的一方，平局用 shared。每张图独立，失去有效分区时清空历史。默认最新损失权重为 0.5，可用 `--loss-ema` 调整。
+
+只在原调度的跳过步评分。vs 列为相对 MAE 降幅，正数为改善。W/L 按图片统计相对 asymmetric 的胜负，平局不计。该实验只比较风险预测，不能推断改变刷新位置后的画质。
