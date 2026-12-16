@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple, Union
 # from ipdb import set_trace as debug
 import numpy as np
 import torch
-from src.methods.tada.tada_dynamics import TADAdynamics as TADAdyn
+from src.methods.ljw.tada_dynamics import TADAdynamics as TADAdyn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.utils import deprecate, is_scipy_available
 from diffusers.utils.torch_utils import randn_tensor
@@ -20,8 +20,8 @@ from diffusers.schedulers.scheduling_utils import (
     SchedulerMixin,
     SchedulerOutput,
 )
-from src.methods.tada.DEIS import AB_fn, compute_multistep_force, phi_fn
-from src.methods.tada.tada_dynamics import apply_cholesky_transform
+from src.methods.ljw.DEIS import AB_fn, compute_multistep_force, phi_fn
+from src.methods.ljw.tada_dynamics import apply_cholesky_transform
 
 if is_scipy_available():
     import scipy.stats

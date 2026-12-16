@@ -6,7 +6,7 @@ import torch
 import numpy as np
 # import torchvision.utils as vutils
 # from ipdb import set_trace as debug
-from src.methods.tada.tada_dynamics import apply_cholesky_transform
+from src.methods.ljw.tada_dynamics import apply_cholesky_transform
 
 
 def compute_multistep_force(fv, prev_fv, integral_norm, idx, r):
