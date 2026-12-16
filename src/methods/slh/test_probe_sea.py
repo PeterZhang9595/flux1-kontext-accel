@@ -3,6 +3,7 @@
 import unittest
 
 from .compare_sea import replay
+from .probe_blend import side_of, trigger_label
 from .probe_sea import forecast, spearman, summarize
 from .run_sea import estimate, increments, plan
 from .sea_risk import BlendedRisk, Risk
@@ -81,6 +82,22 @@ class TestSeaProbe(unittest.TestCase):
 
 
 class TestSeaRisk(unittest.TestCase):
+    def test_trace_trigger_attribution(self):
+        def row(**updates):
+            value = dict(phase="blend", refresh=True, sea=1.0, hybrid=1.0)
+            value.update(updates)
+            return value
+
+        self.assertEqual(trigger_label(row(sea=1.3, hybrid=0.3), 0.5, 1.2), "cap:SEA")
+        self.assertEqual(trigger_label(row(sea=0.3, hybrid=1.3), 0.5, 1.2), "cap:Hybrid")
+        self.assertEqual(trigger_label(row(sea=1.1, hybrid=1.1), 0.5, 1.2), "blend:tie")
+        self.assertEqual(trigger_label(row(sea=1.1, hybrid=1.1), 0.5, None), "blend:tie")
+        self.assertEqual(trigger_label(row(refresh=False), 0.5, 1.2), "-")
+        self.assertEqual(trigger_label(row(phase="cold", sea=0.5, hybrid=None), 0.5, 1.2), "cold")
+        self.assertEqual(side_of("cap:SEA"), "SEA")
+        self.assertEqual(side_of("blend:Hybrid"), "Hybrid")
+        self.assertEqual(side_of("cold"), "other")
+
     def test_raw_clock_reconstructs_changes_across_anchor_resets(self):
         rows = [
             observation(2, 1),
