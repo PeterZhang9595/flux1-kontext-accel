@@ -24,6 +24,7 @@ from .partial import capture_anchor, observe_velocity, plan_observations
 from .projection import Anchor, Feedback
 from .pvr import PVRProfile, select_pvr_anchors
 from .replay_projection import ReplayProjection
+from .sea_risk import MODES, SeaController
 
 
 class Adapter(BaseAdapter):
@@ -41,6 +42,13 @@ class Adapter(BaseAdapter):
         self.stale_lambda = 0.0 if self.variant == "idea2" else float(p.get("stale_lambda", 1.0))
         if self.variant == "seacache" and (not math.isfinite(self.threshold) or self.threshold < 0):
             raise ValueError("Invalid SEA threshold.")
+        self.sea_mode = p.get("sea_mode", "raw")
+        if self.sea_mode not in MODES or (self.sea_mode != "raw" and self.variant != "seacache"):
+            raise ValueError(f"Use sea_mode in {MODES} with variant=seacache.")
+        if self.sea_mode != "raw":
+            risk_threshold = float(p.get("sea_risk_threshold") or 0)
+            if not math.isfinite(risk_threshold) or risk_threshold <= 0:
+                raise ValueError("Set a positive sea_risk_threshold or use run_sea to estimate it.")
         self.projection_mode = p.get("projection_mode", "disabled")
         self.max_delta = float(p.get("projection_max_delta", 0.5))
         modes = ("disabled", "probe", "apply", *ReplayProjection.modes)
@@ -121,7 +129,7 @@ class Adapter(BaseAdapter):
         self.middle = None
         self.observation = None
         self.skipped = self.smoothed_intervals = self.smoothed_steps = 0
-        self.indicator = self.sea_filter = None
+        self.indicator = self.sea_filter = self.controller = None
         self.distance = 0.0
         self.replay_row = None
         self.schedule = self.anchors
@@ -152,6 +160,8 @@ class Adapter(BaseAdapter):
             self.sea_filter = SeaFilter(
                 grid.height, grid.width, ctx.latents.device, float(self.params.get("power_exp", 2.0))
             )
+            if self.sea_mode != "raw":
+                self.controller = SeaController(ctx, grid, self.params)
         elif self.replay_row:
             row = self.replay_row
             if (row["num_inference_steps"], row["height"], row["width"]) != (n, ctx.height, ctx.width):
@@ -182,8 +192,11 @@ class Adapter(BaseAdapter):
                         layer.norm1(embedding[0], emb=embedding[1])[0], self.sigmas[step_idx]
                     )
                     if self.indicator is not None:
-                        self.distance += relative_l1(indicator, self.indicator)
-                        do_refresh = self.distance >= self.threshold or not math.isfinite(self.distance)
+                        if self.controller is None:
+                            self.distance += relative_l1(indicator, self.indicator)
+                            do_refresh = self.distance >= self.threshold or not math.isfinite(self.distance)
+                        else:
+                            do_refresh = self.controller.decide(indicator, self.indicator)
                     self.indicator = indicator
 
         if do_refresh:
@@ -192,6 +205,10 @@ class Adapter(BaseAdapter):
             # Full refresh overwrites the dict entries. Keep references, not tensor copies.
             old_cache = self.residuals.copy() if replayed and self.projection_mode == "future" else None
             predicted = None
+            calibrate = self.controller is not None and step_idx < len(ctx.timesteps) - 1
+            if calibrate and step_idx > 0:
+                with profile("method_seacache_calibrate_ms"):
+                    predicted = predict_cached(ctx, x, t, self.residuals, embedding)
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     predicted = predict_cached(ctx, x, t, self.residuals)
@@ -201,6 +218,9 @@ class Adapter(BaseAdapter):
                 velocity, self.middle = capture_anchor(ctx, x, t, self.residuals)
             else:
                 velocity = refresh(ctx, x, t, self.residuals)
+            if calibrate:
+                with profile("method_seacache_calibrate_ms"):
+                    self.controller.refreshed(x, velocity, self.sigmas[step_idx], predicted)
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     x = smooth_endpoint(
@@ -261,6 +281,14 @@ class Adapter(BaseAdapter):
             "prefix_used": self.prefix if self.n_steps else None,
             "fallback_steps": 0,
         }
+        if self.variant == "seacache":
+            result.update(sea_mode=self.sea_mode, threshold=self.threshold)
+            if self.controller is not None:
+                result.update(
+                    sea_risk_threshold=self.controller.threshold,
+                    sea_split_steps=self.controller.split_steps,
+                    sea_local_bg_steps=self.controller.local_bg_steps,
+                )
         if self.feedback is not None:
             result.update(projection_mode=self.projection_mode, projection=self.feedback.metrics())
         if self.variant in ("idea2", "idea4"):

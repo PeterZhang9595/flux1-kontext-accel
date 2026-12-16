@@ -29,3 +29,9 @@ method:
     replay_log: null
     threshold: 0.45
     power_exp: 2.0
+    # variant=seacache only. Raw uses threshold throughout, others use it for cold start.
+    sea_mode: raw  # raw | global | asymmetric | hybrid
+    sea_risk_threshold: null  # set per calibrated mode, in predicted relative velocity error units
+    sea_ema: 0.5
+    sea_loss_ema: 0.5
+    sea_min_mass: 0.05

@@ -4,6 +4,8 @@ import unittest
 
 from .compare_sea import replay
 from .probe_sea import forecast, spearman, summarize
+from .run_sea import estimate, increments
+from .sea_risk import Risk
 
 
 def observation(step, scale, refresh=False, mass=0.5, terminal=False):
@@ -76,3 +78,34 @@ class TestSeaProbe(unittest.TestCase):
         self.assertAlmostEqual(result["edit"]["ema_mae_reduction"], 1)
         self.assertIsNone(spearman([(1, 1), (1, 2), (1, 3)]))
         self.assertAlmostEqual(spearman([(1, 4), (1, 4), (2, 2), (3, 1)]), -1.0)
+
+
+class TestSeaRisk(unittest.TestCase):
+    def test_selector_uses_previous_gain_and_resets(self):
+        d = dict(full=1.0, edit=1.0, bg=1.0)
+        error = dict(full=2.0, edit=4.0, bg=1.0)
+        for mode, expected in (("global", 2.0), ("asymmetric", 3.0), ("hybrid", 2.5)):
+            risk = Risk(mode)
+            self.assertIsNone(risk.score(d, 0.5))
+            risk.observe(d, error, 0.5)
+            self.assertFalse(risk.local_bg)
+            risk.observe(d, error, 0.5)
+            self.assertEqual(risk.score(d, 0.5), expected)
+            self.assertEqual(risk.score(d, 0.99), 2.0)
+            risk.observe(d, error, 0.99)
+            self.assertEqual(risk.gains, {"full": 2.0})
+            self.assertFalse(risk.local_bg)
+
+    def test_clock_ignores_skip_and_terminal_errors(self):
+        rows = [
+            observation(2, 2, True),
+            observation(3, 99),
+            observation(4, 2, True),
+            observation(5, 99, True, terminal=True),
+        ]
+        rows[2]["distance"] = {k: v * 2 for k, v in rows[1]["distance"].items()}
+        del rows[1]["error"], rows[3]["error"]
+        self.assertEqual(increments(rows, Risk("global")), (3, [1.0, 1.0]))
+        threshold, nfe = estimate([dict(rows=rows, anchors=[1, 2, 4, 5])], "global", 0.5, 0.5, 0.05)
+        self.assertTrue(1 < threshold <= 2)
+        self.assertEqual(nfe, 4)

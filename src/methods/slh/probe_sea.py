@@ -14,40 +14,12 @@ from statistics import mean
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from src.config import load_config
 from src.methods.base import BaseAdapter
 from .calibrate import select_calibration_samples
 from .core import ImageGrid, SeaFilter, embed, get_sigmas, predict_cached, refresh, relative_l1
-
-REGIONS = ("full", "edit", "bg")
-
-
-def align_reference(ctx, grid):
-    ref = ctx.image_latents
-    if ref is None or ctx.latents.shape[0] != 1 or ctx.do_true_cfg or ctx.joint_attention_kwargs:
-        raise ValueError("Use single-image Kontext editing with distilled guidance and default attention.")
-    source = ImageGrid.from_ids(ctx.latent_ids[grid.size :])
-    if source == grid:
-        return ref.float()
-    image = ref.float().transpose(1, 2).reshape(1, -1, source.height, source.width)
-    image = F.interpolate(image, (grid.height, grid.width), mode="bilinear", align_corners=False)
-    return image.flatten(2).transpose(1, 2)
-
-
-def region_weights(x, velocity, sigma, reference):
-    clean = x.float() - sigma * velocity.float()
-    distance = 1 - F.cosine_similarity(clean, reference, dim=-1, eps=1e-6)
-    edit = ((distance - 0.08) / 0.37).clamp(0, 1).flatten()
-    return torch.stack([edit, 1 - edit])
-
-
-def regional_l1(current, reference, weights):
-    """Inputs are [tokens, channels], weights [2, tokens]."""
-    diff = (current.float() - reference.float()).abs().mean(dim=-1)
-    scale = reference.float().abs().mean(dim=-1)
-    return (weights @ diff) / (weights @ scale).clamp_min(1e-12)
+from .sea_risk import REGIONS, align_reference, region_weights, regional_l1
 
 
 class SeaProbe(BaseAdapter):
