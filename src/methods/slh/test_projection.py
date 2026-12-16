@@ -8,6 +8,7 @@ import torch
 
 from src.config import load_config
 from .adapter import Adapter
+from .replay_projection import future_change, interpolated_endpoint, project_change
 from .projection import Anchor, Feedback, Window, estimate
 from .probe_projection import Probe, summarize
 from .test_idea4 import simulate
@@ -25,6 +26,39 @@ def config(mode, limit=0.5):
 
 
 class TestProjection(unittest.TestCase):
+    def test_interpolated_endpoint_and_projection(self):
+        a = Anchor(0, None, torch.tensor([2.0, 4.0]))
+        b = Anchor(3, None, torch.tensor([6.0, 8.0]))
+        sigmas = [1.0, 0.9, 0.7, 0.6, 0.4, 0.0]
+        ref = interpolated_endpoint(torch.zeros(2), a, b, sigmas)
+        # The first step at a already ran. Remaining velocities are [3,5] and [5,7].
+        torch.testing.assert_close(ref, torch.tensor([-1.1, -1.7]))
+        raw, clipped, _ = project_change(ref, torch.tensor([1.0, 0.0]), 0.5)
+        self.assertAlmostEqual(raw.item(), -1.1, places=5)
+        self.assertEqual(clipped.item(), -0.5)
+
+    def test_three_anchor_innovation(self):
+        sigmas = [1.0, 0.9, 0.7, 0.6, 0.4, 0.0]
+        # q(k) = k^2. Subtract the PoST line 3*k and integrate over k=1,2.
+        b = torch.tensor([9.0])
+        c = torch.tensor([16.0])
+        correction = future_change(0, 3, 4, b, c, sigmas)
+        self.assertAlmostEqual(correction.item(), 0.6, places=6)
+        self.assertAlmostEqual(future_change(0, 3, 4, b, 0.75 * c, sigmas).item(), 0.0, places=6)
+
+    def test_alternative_budgets_and_timing(self):
+        base, _, common = simulate(Adapter(config("disabled")), 50, 12)
+        for mode in ("linear", "v2", "v3", "future"):
+            adapter = Adapter(config(mode))
+            image, count, metrics = simulate(adapter, 50, 12)
+            self.assertEqual(count, 16)
+            self.assertEqual(metrics["refresh_steps"], common["refresh_steps"])
+            self.assertTrue(torch.isfinite(image).all())
+            self.assertEqual(len(metrics["projection"]), 0 if mode == "linear" else 8)
+            if mode != "linear":
+                self.assertEqual(metrics["projection"][0]["applied_at"], 11 if mode == "v3" else 16)
+                self.assertTrue(torch.equal(base, simulate(Adapter(config(mode, 0)), 50, 12)[0]))
+
     def test_affine_field_both_signs_and_orthogonal_component(self):
         sigmas = [1, 0.95, 0.87, 0.78, 0.7, 0.55, 0]
         d = torch.tensor([0.05, 0.0])

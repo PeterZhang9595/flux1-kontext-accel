@@ -23,6 +23,7 @@ from .idea4 import Costs
 from .partial import capture_anchor, observe_velocity, plan_observations
 from .projection import Anchor, Feedback
 from .pvr import PVRProfile, select_pvr_anchors
+from .replay_projection import ReplayProjection
 
 
 class Adapter(BaseAdapter):
@@ -42,8 +43,9 @@ class Adapter(BaseAdapter):
             raise ValueError("Invalid SEA threshold.")
         self.projection_mode = p.get("projection_mode", "disabled")
         self.max_delta = float(p.get("projection_max_delta", 0.5))
-        if self.projection_mode not in ("disabled", "probe", "apply") or not 0 <= self.max_delta <= 1:
-            raise ValueError("Expected projection_mode=disabled/probe/apply and projection_max_delta in [0,1].")
+        modes = ("disabled", "probe", "apply", *ReplayProjection.modes)
+        if self.projection_mode not in modes or not 0 <= self.max_delta <= 1:
+            raise ValueError(f"Expected projection_mode in {modes} and projection_max_delta in [0,1].")
         if self.projection_mode != "disabled" and self.variant in ("seacache", "partial_post"):
             raise ValueError("Projection requires ordinary velocity-space PoST replay.")
         self.anchors = set()
@@ -106,9 +108,11 @@ class Adapter(BaseAdapter):
                 raise ValueError("partial_post requires FLUX with 19 double and 38 single blocks.")
 
     def _reset_sample(self):
-        self.feedback = (
-            Feedback(self.projection_mode, self.max_delta) if self.projection_mode != "disabled" else None
-        )
+        self.feedback = None
+        if self.projection_mode in ReplayProjection.modes:
+            self.feedback = ReplayProjection(self.projection_mode, self.max_delta)
+        elif self.projection_mode != "disabled":
+            self.feedback = Feedback(self.projection_mode, self.max_delta)
         self.residuals = {}
         self.proposals = []
         self.start = None
@@ -185,6 +189,9 @@ class Adapter(BaseAdapter):
         if do_refresh:
             raw = x
             replayed = bool(self.proposals)
+            # Full refresh overwrites the dict entries. Keep references, not tensor copies.
+            old_cache = self.residuals.copy() if replayed and self.projection_mode == "future" else None
+            predicted = None
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     predicted = predict_cached(ctx, x, t, self.residuals)
@@ -211,9 +218,13 @@ class Adapter(BaseAdapter):
                 self.proposals.clear()
             if self.feedback is not None:
                 with profile("method_projection_ms"):
-                    x = self.feedback.advance(
-                        Anchor(step_idx, raw, velocity), x, self.start, replayed, self.sigmas
-                    )
+                    anchor = Anchor(step_idx, raw, velocity)
+                    if isinstance(self.feedback, ReplayProjection):
+                        x = self.feedback.advance(
+                            anchor, x, self.start, predicted, old_cache, self.sigmas, ctx, t
+                        )
+                    else:
+                        x = self.feedback.advance(anchor, x, self.start, replayed, self.sigmas)
             self.refresh_steps.append(step_idx + 1)
             self.distance = 0.0
         else:

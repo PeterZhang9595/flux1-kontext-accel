@@ -16,7 +16,9 @@ method:
 
     # fixed_post uses the historical 16 PVR anchors directly, without loading profiles.
     fixed_anchors: [1, 2, 3, 4, 5, 6, 7, 11, 16, 21, 28, 36, 43, 47, 49, 50]
-    # Optional three-anchor feedback for fixed_post, seapost_base, idea2 or idea4.
+    # For fixed_post, seapost_base, idea2 or idea4. No fitting required for feedback.
+    # v2 = delayed projection, v3 = immediate projection, linear = pure velocity interpolation
+    # future = three-anchor projection using the same left cache at b and c
     projection_mode: "disabled"  # disabled | probe (log only) | apply
     projection_max_delta: 0.5   # clamp alpha to [1 - delta, 1 + delta]
 

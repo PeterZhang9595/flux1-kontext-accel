@@ -14,6 +14,7 @@ from src.methods.base import BaseAdapter
 from .adapter import Adapter
 from .core import refresh
 from .projection import Feedback
+from .replay_projection import ReplayProjection
 
 
 class Reference(BaseAdapter):
@@ -149,8 +150,28 @@ def summarize(samples):
     return summary
 
 
+def summarize_comparison(samples, modes):
+    """Pool per-image final latent MSE. Per-image values remain in the JSON."""
+    base = sum(row["base_mse"] for row in samples)
+    summary = {"images": len(samples), "base_mse": base / len(samples)}
+    for mode in modes:
+        total = sum(row[mode]["mse"] for row in samples)
+        summary[mode] = {
+            "mse": total / len(samples),
+            "final_latent_reduction": 1 - total / base if base else None,
+            "images_improved": sum(row[mode]["mse"] < row["base_mse"] for row in samples),
+        }
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--compare",
+        nargs="+",
+        choices=ReplayProjection.modes,
+        help="Compare these closed-loop methods to one shared 50-step reference and fixed 16-step Base.",
+    )
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--sample-ids", nargs="+", help="Specific smoketest IDs, overriding --num-samples.")
     parser.add_argument(
@@ -161,6 +182,10 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("benchmarks/data/kontext_bench"))
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.compare:
+        if args.probe_only or args.check_jacobian:
+            parser.error("--compare is separate from the original Jacobian diagnostic.")
+        args.compare = list(dict.fromkeys(args.compare))
     with (args.data_dir / "manifest_smoketest.jsonl").open(encoding="utf8") as f:
         rows = [json.loads(line) for line in f if line.strip()]
     if args.sample_ids:
@@ -186,10 +211,11 @@ def main():
             },
         )
 
-    cfg = config("probe")
-    reference = Reference(cfg)
-    probe = Probe(cfg, reference, args.check_jacobian)
-    apply = Adapter(config("apply"))
+    cfg = config("disabled" if args.compare else "probe")
+    reference = BaseAdapter(cfg) if args.compare else Reference(cfg)
+    probe = Adapter(cfg) if args.compare else Probe(cfg, reference, args.check_jacobian)
+    modes = [] if args.probe_only else (args.compare or ["apply"])
+    candidates = {mode: Adapter(config(mode)) for mode in modes}
     out = args.out or Path("outputs") / f"projection_{datetime.now():%Y%m%d_%H%M%S}.json"
     if out.exists():
         raise FileExistsError(out)
@@ -222,21 +248,30 @@ def main():
             category=row["category"],
             seed=base.seed,
             anchors=metrics["refresh_steps"],
-            rows=metrics["projection"],
+            rows=metrics.get("projection", []),
             base_mse=mse(base.image, teacher.image).item(),
         )
         if base.seed != teacher.seed:
             raise ValueError("Seed mismatch.")
-        if not args.probe_only:
-            candidate = run(apply)
+        for mode, adapter in candidates.items():
+            candidate = run(adapter)
             if candidate.seed != base.seed or candidate.method_metrics["refresh_steps"] != sample["anchors"]:
                 raise ValueError("Closed-loop seed or anchors differ.")
-            sample["apply_mse"] = mse(candidate.image, teacher.image).item()
-            sample["apply_rows"] = candidate.method_metrics["projection"]
+            loss = mse(candidate.image, teacher.image).item()
+            if args.compare:
+                sample[mode] = dict(mse=loss, rows=candidate.method_metrics["projection"])
+                print(f"{mode} final latent MSE {loss:.6g} (Base {sample['base_mse']:.6g})", flush=True)
+            else:
+                sample["apply_mse"] = loss
+                sample["apply_rows"] = candidate.method_metrics["projection"]
         samples.append(sample)
-        summary = summarize(samples)
+        summary = summarize_comparison(samples, args.compare) if args.compare else summarize(samples)
         report = dict(
-            max_delta=args.max_delta, check_jacobian=args.check_jacobian, samples=samples, summary=summary
+            compare=args.compare,
+            max_delta=args.max_delta,
+            check_jacobian=args.check_jacobian,
+            samples=samples,
+            summary=summary,
         )
         out.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
         print(json.dumps(summary, indent=2), flush=True)

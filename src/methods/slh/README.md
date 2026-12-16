@@ -9,6 +9,21 @@
 | seapost_base | 历史全图 PVR 核与逆步长权重 | SeaPoST |
 | seacache | 在线 SEA 阈值 | 无 |
 
+## 固定锚点的投影实验
+
+用 `fixed_post` 固定到历史 PVR 的 16 个锚点。以下命令独立运行，无需加载标定文件。每张图共用一次 50 步参考和一次 16 步 Base，每个列出的候选再跑 16 次完整前向。
+
+```bash
+HF_HUB_OFFLINE=1 python -m src.methods.slh.probe_projection --sample-ids kb_0073_03 kb_0084_00 --compare v3 linear future
+```
+
+- `linear` 直接用两端速度对 σ 线性插值，重新积分跳过的步。
+- `v3` 把插值终点与 PoST 终点之差投影到本段 PoST 修正方向，立即调整。
+- `v2` 将相同调整延迟到下一次刷新，作为可选消融。
+- `future` 到下一次刷新 c 时，额外用左锚点 a 的残差计算一次轻量预测。以 a 的缓存为共同参照，取 b、c 两处预测误差。假定误差在修正方向上随步号二次变化，积分其相对线性 PoST 的差值，仅更新上一段修正方向上的分量。该假设无法保证消除非线性自然演化。不会重跑已完成的区间。
+
+`--max-delta` 默认 0.5，限制相对于原 PoST 修正量的额外调整比例，纯插值不受限。JSON 中的 `alpha` 是截断前估计，`delta` 是实际使用的增量系数。`final_latent_reduction` 为 1 减去候选与 Base 的平均最终 latent MSE 之比，两者均相对同图同种子的 50 步轨迹。正数代表该误差下降。正式图片评测可用已有推理脚本，附加 `--set method.params.variant=fixed_post --set method.params.projection_mode=future` 并使用独立 tag。Base 对应 `disabled`。
+
 ## 标定和检查
 
 在仓库根目录运行。沿用团队模型路径和数据目录。只需标定一次，两种 DP 共用结果。
