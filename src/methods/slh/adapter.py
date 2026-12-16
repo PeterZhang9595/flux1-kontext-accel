@@ -21,6 +21,7 @@ from .core import (
 )
 from .idea4 import Costs
 from .partial import capture_anchor, observe_velocity, plan_observations
+from .projection import Anchor, Feedback
 from .pvr import PVRProfile, select_pvr_anchors
 
 
@@ -39,6 +40,12 @@ class Adapter(BaseAdapter):
         self.stale_lambda = 0.0 if self.variant == "idea2" else float(p.get("stale_lambda", 1.0))
         if self.variant == "seacache" and (not math.isfinite(self.threshold) or self.threshold < 0):
             raise ValueError("Invalid SEA threshold.")
+        self.projection_mode = p.get("projection_mode", "disabled")
+        self.max_delta = float(p.get("projection_max_delta", 0.5))
+        if self.projection_mode not in ("disabled", "probe", "apply") or not 0 <= self.max_delta <= 1:
+            raise ValueError("Expected projection_mode=disabled/probe/apply and projection_max_delta in [0,1].")
+        if self.projection_mode != "disabled" and self.variant in ("seacache", "partial_post"):
+            raise ValueError("Projection requires ordinary velocity-space PoST replay.")
         self.anchors = set()
         self.partial_plan = {}
         self.n_steps = None
@@ -57,6 +64,16 @@ class Adapter(BaseAdapter):
             costs = Costs.load(p.get("idea4_profile", "src/methods/slh/profiles/kontext_idea4.json"))
             self.n_steps = costs.post.shape[0]
             self.anchors = set(costs.solve(self.budget, self.prefix, self.stale_lambda))
+        elif self.variant == "fixed_post":
+            steps = p.get("fixed_anchors", [])
+            self.n_steps = int(cfg.get("pipeline", {}).get("num_inference_steps", 50))
+            if (len(steps) != self.budget or steps != sorted(set(steps))
+                    or not all(type(i) is int for i in steps)
+                    or not steps or steps[0] != 1 or steps[-1] != self.n_steps
+                    or not 1 <= self.prefix <= self.budget
+                    or steps[:self.prefix] != list(range(1,self.prefix+1))):
+                raise ValueError("fixed_anchors must match budget, prefix, first and last steps.")
+            self.anchors = {i - 1 for i in steps}
         elif self.variant in ("seapost_base", "partial_post"):
             if not self.replay:
                 profile = PVRProfile.load(p.get("profile_path", "src/methods/slh/profiles/kontext_pvr.json"))
@@ -89,6 +106,9 @@ class Adapter(BaseAdapter):
                 raise ValueError("partial_post requires FLUX with 19 double and 38 single blocks.")
 
     def _reset_sample(self):
+        self.feedback = (
+            Feedback(self.projection_mode, self.max_delta) if self.projection_mode != "disabled" else None
+        )
         self.residuals = {}
         self.proposals = []
         self.start = None
@@ -119,6 +139,8 @@ class Adapter(BaseAdapter):
             raise ValueError(f"Profile has {self.n_steps} steps, engine requested {n}. Recalibrate.")
         if ctx.joint_attention_kwargs:
             raise ValueError("SLH does not support custom joint attention arguments.")
+        if self.feedback and ctx.latents.shape[0] != 1:
+            raise ValueError("Projection currently supports one image per batch.")
         if self.partial_plan and ctx.do_true_cfg:
             raise ValueError("partial_post requires the baseline single-branch distilled guidance.")
         if self.variant == "seacache":
@@ -161,6 +183,8 @@ class Adapter(BaseAdapter):
                     self.indicator = indicator
 
         if do_refresh:
+            raw = x
+            replayed = bool(self.proposals)
             if self.proposals:
                 with profile("method_postdictive_smooth_ms"):
                     predicted = predict_cached(ctx, x, t, self.residuals)
@@ -185,6 +209,11 @@ class Adapter(BaseAdapter):
                 self.smoothed_intervals += 1
                 self.smoothed_steps += len(self.proposals)
                 self.proposals.clear()
+            if self.feedback is not None:
+                with profile("method_projection_ms"):
+                    x = self.feedback.advance(
+                        Anchor(step_idx, raw, velocity), x, self.start, replayed, self.sigmas
+                    )
             self.refresh_steps.append(step_idx + 1)
             self.distance = 0.0
         else:
@@ -221,6 +250,8 @@ class Adapter(BaseAdapter):
             "prefix_used": self.prefix if self.n_steps else None,
             "fallback_steps": 0,
         }
+        if self.feedback is not None:
+            result.update(projection_mode=self.projection_mode, projection=self.feedback.metrics())
         if self.variant in ("idea2", "idea4"):
             result["stale_lambda"] = self.stale_lambda
         if self.partial_plan:

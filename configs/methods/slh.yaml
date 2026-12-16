@@ -14,6 +14,12 @@ method:
     idea4_profile: "src/methods/slh/profiles/kontext_idea4.json"
     stale_lambda: 1.0
 
+    # fixed_post uses the historical 16 PVR anchors directly, without loading profiles.
+    fixed_anchors: [1, 2, 3, 4, 5, 6, 7, 11, 16, 21, 28, 36, 43, 47, 49, 50]
+    # Optional three-anchor feedback for fixed_post, seapost_base, idea2 or idea4.
+    projection_mode: "disabled"  # disabled | probe (log only) | apply
+    projection_max_delta: 0.5   # clamp alpha to [1 - delta, 1 + delta]
+
     # Keep the historical PVR baseline separate. The new profile also includes K_full.
     profile_path: "src/methods/slh/profiles/kontext_pvr.json"
     temporal_power: 0.5
