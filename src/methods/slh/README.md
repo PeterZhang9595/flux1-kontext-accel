@@ -56,3 +56,17 @@ python scripts/summarize_results.py --dataset kontext_bench --split smoketest
 旧 Plan A、B、AB 及其配置、说明和标定脚本都保存在提交 `b38f64f`（本地备份分支 `backup/slh-pre-idea4-b38f64f`）。如需复现实验，可用 `git worktree add --detach ../slh-v3 b38f64f` 单独检出。未跟踪的权重、标定文件和日志需要复用原路径。更早的 `backup_uniform/` 未改动。
 
 `python -m unittest src.methods.slh.test_idea4 -v` 可用 CPU 测试 DP、标定和连续采样。详见 [PLAN.md](PLAN.md)。
+
+## 纯 SeaCache 误差探针
+
+从仓库根目录执行 `HF_HUB_OFFLINE=1 python -m src.methods.slh.probe_sea`。默认按类别轮选 5 张不同源图，排除 smoketest 和 subset 的源图。每步执行一次完整模型，保存误差标签。此处不使用 PVR、回放或任何离线核。
+
+- 默认 `--trajectory teacher` 按完整速度推进。可用 `--trajectory cache` 复验真实缓存轨迹，跳过步的完整前向仅提供标签。这两种模式都不是测速或画质评测。
+- 模拟刷新决策与原版 SEA 相同，按全图累计距离和 YAML 中的阈值刷新，首末步强制刷新。可通过 `--threshold` 覆盖。统计中报告平均刷新数，不保证 16 步。
+- 在刷新步用当前预测干净 latent 与参考 latent 的余弦失配度生成软权重，0.08 到 0.45 线性映射到 [0,1]。掩码冻结至下一刷新步评分结束。如果某侧权重占比低于 5%，仅统计全图。
+- 每步记录区域累计 SEA 相对 L1 距离 D、同状态下缓存速度与完整速度的相对 L1 误差 E。刷新时先预测，再用 E/D 更新 EMA。模拟跳过步和强制末步的误差不进入更新。每张图重新初始化，无跨图拟合。
+- JSON 写到 outputs/。可运行 `python -m src.methods.slh.probe_sea --rescore outputs/实际文件名.json --ema 0.25` 在原轨迹上重算，不加载模型，不改变刷新位置。
+
+汇总只评分第一次有效更新后原调度会跳过的步。`full.mae` 比较首次观测固定系数 frozen 与在线更新 global_ema。`edit.mae` 和 `bg.mae` 在同一目标上比较全图预测 global_ema、区域距离乘全图系数 shared、区域距离乘独立系数 regional。区域系数尚未初始化时回退 shared。检查 regional_ready_skips，避免在有效样本极少时下结论。
+
+`ema_mae_reduction` 为 1 减去新旧 MAE 比值，全图比较 global_ema 与 frozen，分区比较 regional 与 shared。正数表示预测误差减少。`images_improved` 按图片分别比较，汇总 MAE 按有效步汇集。距离与误差的秩相关以及相邻刷新系数的秩相关均按图计算后取均值。常量序列或不足三对时不计算秩相关。决定是否继续时也要看各图结果与跳过步样本数。
