@@ -14,7 +14,7 @@ from .sea_risk import DEFAULT_MODES, MODES, BlendedRisk, Risk, trend_distance
 BASE = Path("experiments/20261207_011912__baseline__50steps__kontext_bench__smoketest")
 
 
-def _clock(rows, risk, trend=None):
+def _clock(rows, risk, trend=None, prefix=1):
     """Freeze masks and gain updates on logged anchors. Never read a skip error."""
     forced = 2  # first and terminal
     changes = []
@@ -26,7 +26,12 @@ def _clock(rows, risk, trend=None):
         # Raw SEA can change its threshold from step 2. Calibrated modes
         # keep the logged cold start until their first measured gain.
         score = d["full"] if risk is None else risk.score(d, mass)
-        if score is None:
+        if row["step"] <= prefix:
+            # Spend this forward unconditionally. Keep learning on logged anchors
+            # and subtract any pre-prefix distance if the probe skipped this step.
+            forced += 1
+            previous = 0.0 if score is None else score
+        elif score is None:
             forced += int(row["refresh"])
         else:
             change = score - previous
@@ -49,7 +54,7 @@ def increments(rows, risk):
     return forced, [delta for delta, _ in changes]
 
 
-def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None, trend=None):
+def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None, trend=None, prefix=1):
     # Approximate the new clock with additive increments on the old trajectory.
     # A real new refresh changes the mask, state and gains, so always report actual NFE.
     def new_risk():
@@ -59,7 +64,7 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
             return BlendedRisk(ema, loss_ema, min_mass, *blend)
         return Risk(mode, ema, loss_ema, min_mass)
 
-    traces = [_clock(s["rows"], new_risk(), trend) for s in samples]
+    traces = [_clock(s["rows"], new_risk(), trend, prefix) for s in samples]
     target = sum(len(s["anchors"]) for s in samples) if target_nfe is None else target_nfe * len(samples)
 
     def count(threshold):
@@ -150,7 +155,7 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     return params, approx
 
 
-def gain_plans(data, report, target=15):
+def gain_plans(data, report, target=15, prefix=1):
     """Three-way ablation on the same calibration data, with no Blend, cap or feedback."""
     ids = {s["sample_id"] for s in data["samples"]}
     results = report["results"]
@@ -166,11 +171,13 @@ def gain_plans(data, report, target=15):
     yield "raw_gain", None, raw, raw_nfe
     for name, profile in (("hybrid_fixed", None), ("hybrid_trend", trend)):
         threshold, approx = estimate(
-            data["samples"], "hybrid", 1.0, 0.5, data["min_mass"], target, trend=profile
+            data["samples"], "hybrid", 1.0, 0.5, data["min_mass"], target, trend=profile, prefix=prefix
         )
         params = dict(
             raw,
             sea_mode="hybrid",
+            sea_prefix=prefix,
+            budget_steps=target,
             sea_ema=1.0,
             sea_loss_ema=0.5,
             sea_min_mass=data["min_mass"],
@@ -178,7 +185,7 @@ def gain_plans(data, report, target=15):
         )
         if profile is not None:
             params["sea_gain_trend"] = profile
-        yield name, target, params, approx
+        yield (f"{name}_p{prefix}" if prefix > 1 else name), target, params, approx
 
 
 def run(mode, params, baseline, reference, target=None):
@@ -229,11 +236,13 @@ def run(mode, params, baseline, reference, target=None):
         params["sea_mode"],
         params.get("sea_cap_gamma"),
         params.get("sea_budget_eta", 0.0),
+        params.get("sea_prefix", 1),
     )
 
 
 def read_result(
-    folder, mode, target, baseline, reference, expected_mode, expected_cap=None, expected_eta=0.0
+    folder, mode, target, baseline, reference, expected_mode, expected_cap=None, expected_eta=0.0,
+    expected_prefix=1,
 ):
     snapshot = folder / "config_resolved.yaml"
     offload = load_config(snapshot)["model"].get("offload_mode", "none") if snapshot.is_file() else None
@@ -260,6 +269,11 @@ def read_result(
     anchors = {k: r["method_metrics"]["refresh_steps"] for k, r in perf.items()}
     for row in perf.values():
         metrics = row["method_metrics"]
+        if expected_prefix > 1 and (
+            metrics.get("prefix_used") != expected_prefix
+            or metrics["refresh_steps"][:expected_prefix] != list(range(1, expected_prefix + 1))
+        ):
+            raise ValueError(f"Missing forced prefix of {expected_prefix} in {folder}.")
         if (
             metrics["smoothed_steps"]
             or metrics["variant"] != "seacache"
@@ -342,6 +356,9 @@ def main():
     p.add_argument(
         "--gain-cv", type=Path, help="Run raw SEA, Hybrid alpha=1, and Hybrid alpha=1 + refit trend."
     )
+    p.add_argument(
+        "--gain-prefix", type=int, default=1, help="Force the first P Hybrid refreshes within the 15 NFE target."
+    )
     p.add_argument("--modes", choices=MODES, nargs="+", default=DEFAULT_MODES)
     p.add_argument(
         "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
@@ -376,13 +393,14 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if not 1 <= args.gain_prefix <= 13 or (args.gain_prefix != 1 and not args.gain_cv):
+        p.error("--gain-prefix requires --gain-cv and a length from 1 to 13.")
     if args.gain_cv and (
         args.modes != DEFAULT_MODES
         or args.targets
         or args.proxy_offset
         or args.cap_gamma
         or args.budget_eta
-        or args.compare_raw
         or args.compare_blend
     ):
         p.error("--gain-cv defines its own three methods and budgets.")
@@ -454,7 +472,11 @@ def main():
         report = json.loads(args.gain_cv.read_text(encoding="utf8"))
         if Path(report["source"]).name != args.trace.name:
             p.error("The gain report was produced from a different probe.")
-        for mode, target, params, approx in gain_plans(data, report):
+        if any(control["offload"] != offload for control in comparisons):
+            p.error("Reused raw controls must also use preencode_offload_text.")
+        for mode, target, params, approx in gain_plans(data, report, prefix=args.gain_prefix):
+            if mode == "raw_gain" and args.compare_raw:
+                continue
             plans[target, mode] = params
             print(
                 f"{mode}: proxy NFE={approx:.2f}, threshold={params.get('sea_risk_threshold', params['threshold'])}",
@@ -490,9 +512,10 @@ def main():
         for raw in comparisons:
             compare_raw(raw, r)
     if args.gain_cv:
-        raw, fixed, trend = results
-        compare_raw(raw, fixed)
-        compare_raw(raw, trend)
+        fixed, trend = results[-2:]
+        if not comparisons:
+            compare_raw(results[0], fixed)
+            compare_raw(results[0], trend)
         compare_raw(fixed, trend)
         return
     for a, b in zip(results, results[1:]):

@@ -82,6 +82,17 @@ class TestSeaProbe(unittest.TestCase):
 
 
 class TestSeaRisk(unittest.TestCase):
+    def test_prefix_counts_each_step_once_and_preserves_last_observed_gain(self):
+        rows = [observation(i, i, True) for i in range(2, 6)]
+        rows.extend([observation(6, 99), observation(7, 99, True, terminal=True)])
+        del rows[4]["error"]
+        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(2.5, 1.0)]))
+        # If the trace skipped step 5, use the step 4 gain and only the new distance at 6.
+        rows[3]["refresh"] = False
+        del rows[3]["error"]
+        rows[4]["distance"]["full"] = 1.0
+        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(2.0, 1.0)]))
+
     def test_trend_can_fall_within_a_reuse_interval(self):
         rows = [observation(2, 2, True), observation(3, 99), observation(4, 99)]
         rows[2]["distance"] = {k: 2 * v for k, v in rows[1]["distance"].items()}

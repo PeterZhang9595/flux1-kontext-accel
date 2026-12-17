@@ -43,6 +43,9 @@ class Adapter(BaseAdapter):
         if self.variant == "seacache" and (not math.isfinite(self.threshold) or self.threshold < 0):
             raise ValueError("Invalid SEA threshold.")
         self.sea_mode = p.get("sea_mode", "raw")
+        self.sea_prefix = int(p.get("sea_prefix", 1))
+        if self.sea_prefix < 1 or (self.sea_prefix > 1 and self.sea_mode != "hybrid"):
+            raise ValueError("A forced SEA prefix requires sea_mode=hybrid and a positive length.")
         if float(p.get("sea_budget_eta", 0.0)) and self.sea_mode != "blend":
             raise ValueError("sea_budget_eta requires sea_mode=blend.")
         if self.sea_mode not in MODES or (self.sea_mode != "raw" and self.variant != "seacache"):
@@ -158,6 +161,8 @@ class Adapter(BaseAdapter):
         if self.partial_plan and ctx.do_true_cfg:
             raise ValueError("partial_post requires the baseline single-branch distilled guidance.")
         if self.variant == "seacache":
+            if self.sea_prefix > n:
+                raise ValueError("sea_prefix exceeds the number of denoising steps.")
             grid = ImageGrid.from_ids(ctx.latent_ids[: ctx.latents.shape[1]])
             self.sea_filter = SeaFilter(
                 grid.height, grid.width, ctx.latents.device, float(self.params.get("power_exp", 2.0))
@@ -199,6 +204,9 @@ class Adapter(BaseAdapter):
                             do_refresh = self.distance >= self.threshold or not math.isfinite(self.distance)
                         else:
                             do_refresh = self.controller.decide(indicator, self.indicator, step_idx + 1)
+                            # Always consume the preceding refresh observation, even inside the prefix.
+                            if step_idx < self.sea_prefix:
+                                do_refresh = True
                     self.indicator = indicator
 
         if do_refresh:
@@ -284,7 +292,7 @@ class Adapter(BaseAdapter):
             "fallback_steps": 0,
         }
         if self.variant == "seacache":
-            result.update(sea_mode=self.sea_mode, threshold=self.threshold)
+            result.update(sea_mode=self.sea_mode, threshold=self.threshold, prefix_used=self.sea_prefix)
             if self.controller is not None:
                 result.update(
                     sea_risk_threshold=self.controller.threshold,
