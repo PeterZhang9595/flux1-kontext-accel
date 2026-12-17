@@ -41,3 +41,6 @@ method:
     sea_min_mass: 0.05
     # Blend only. If set (>=1), refresh when normalized SEA or Hybrid score reaches it.
     sea_cap_gamma: null
+    # Optional uncapped Blend feedback: cutoff = 1 + eta * clip(actual - virtual, -2, 2).
+    sea_budget_eta: 0.0
+    sea_virtual_threshold: null  # run_sea fits the standalone raw SEA threshold at the target NFE

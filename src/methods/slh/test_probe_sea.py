@@ -6,7 +6,7 @@ from .compare_sea import replay
 from .probe_blend import side_of, trigger_label
 from .probe_sea import forecast, spearman, summarize
 from .run_sea import estimate, increments, plan
-from .sea_risk import BlendedRisk, Risk
+from .sea_risk import BlendedRisk, BudgetFeedback, Risk
 
 
 def observation(step, scale, refresh=False, mass=0.5, terminal=False):
@@ -82,6 +82,34 @@ class TestSeaProbe(unittest.TestCase):
 
 
 class TestSeaRisk(unittest.TestCase):
+    def test_budget_uses_previous_counts_and_an_independent_virtual_clock(self):
+        feedback = BudgetFeedback(0.1, 1.0)
+        # Actual refresh at 2 must not reset the raw distance. At 3 the
+        # virtual refresh cannot cancel the penalty until the next step.
+        self.assertTrue(feedback.decide(2, 0.6, None, True))
+        self.assertFalse(feedback.decide(3, 0.5, 1.05, True))
+        self.assertAlmostEqual(feedback.cutoff, 1.1)
+        self.assertEqual(feedback.balance, 0)
+        self.assertFalse(feedback.decide(4, 1.0, 0.95, False))
+        self.assertEqual(feedback.cutoff, 1.0)
+        self.assertTrue(feedback.decide(5, 0.1, 0.95, False))
+        self.assertAlmostEqual(feedback.cutoff, 0.9)
+        self.assertEqual(feedback.metrics(6)["sea_virtual_steps"], [1, 3, 4, 6])
+        self.assertEqual(feedback.advanced, [5])
+        self.assertEqual(feedback.deferred, [3])
+        self.assertEqual(feedback.balance, 0)
+
+    def test_budget_clips_cutoff_but_preserves_actual_difference(self):
+        for ahead, expected in ((True, 1.2), (False, 0.8)):
+            feedback = BudgetFeedback(0.1, 1.0)
+            for step in range(2, 6):
+                feedback.decide(step, 0.1 if ahead else 1.1, 2.0 if ahead else 0.2, ahead)
+            self.assertAlmostEqual(feedback.cutoff, expected)
+            self.assertEqual(feedback.balance, 4 if ahead else -4)
+        for eta in (-0.1, 0.5, float("nan")):
+            with self.assertRaises(ValueError):
+                BudgetFeedback(eta, 1.0)
+
     def test_trace_trigger_attribution(self):
         def row(**updates):
             value = dict(phase="blend", refresh=True, sea=1.0, hybrid=1.0)
@@ -89,6 +117,7 @@ class TestSeaRisk(unittest.TestCase):
             return value
 
         self.assertEqual(trigger_label(row(sea=1.3, hybrid=0.3), 0.5, 1.2), "cap:SEA")
+        self.assertEqual(trigger_label(row(sea=1.1, hybrid=0.8, cutoff=0.9), 0.5, None), "blend:SEA")
         self.assertEqual(trigger_label(row(sea=0.3, hybrid=1.3), 0.5, 1.2), "cap:Hybrid")
         self.assertEqual(trigger_label(row(sea=1.1, hybrid=1.1), 0.5, 1.2), "blend:tie")
         self.assertEqual(trigger_label(row(sea=1.1, hybrid=1.1), 0.5, None), "blend:tie")
@@ -136,6 +165,12 @@ class TestSeaRisk(unittest.TestCase):
         self.assertEqual(nfe, 4)
         self.assertEqual(params["sea_risk_threshold"], 1.0)
         self.assertEqual(params["threshold"], data["threshold"])
+        feedback, feedback_nfe = plan(data, "blend", 4, budget_eta=0.1)
+        self.assertEqual(feedback.pop("sea_virtual_threshold"), raw["threshold"])
+        self.assertEqual(feedback.pop("sea_budget_eta"), 0.1)
+        self.assertEqual((feedback, feedback_nfe), (params, nfe))
+        with self.assertRaises(ValueError):
+            plan(data, "blend", 4, cap=1.2, budget_eta=0.1)
         capped, capped_nfe = plan(data, "blend", 4, cap=1.2)
         self.assertEqual(capped_nfe, nfe)
         self.assertEqual(capped.pop("sea_cap_gamma"), 1.2)

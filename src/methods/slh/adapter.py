@@ -43,6 +43,8 @@ class Adapter(BaseAdapter):
         if self.variant == "seacache" and (not math.isfinite(self.threshold) or self.threshold < 0):
             raise ValueError("Invalid SEA threshold.")
         self.sea_mode = p.get("sea_mode", "raw")
+        if float(p.get("sea_budget_eta", 0.0)) and self.sea_mode != "blend":
+            raise ValueError("sea_budget_eta requires sea_mode=blend.")
         if self.sea_mode not in MODES or (self.sea_mode != "raw" and self.variant != "seacache"):
             raise ValueError(f"Use sea_mode in {MODES} with variant=seacache.")
         if self.sea_mode != "raw":
@@ -196,7 +198,7 @@ class Adapter(BaseAdapter):
                             self.distance += relative_l1(indicator, self.indicator)
                             do_refresh = self.distance >= self.threshold or not math.isfinite(self.distance)
                         else:
-                            do_refresh = self.controller.decide(indicator, self.indicator)
+                            do_refresh = self.controller.decide(indicator, self.indicator, step_idx + 1)
                     self.indicator = indicator
 
         if do_refresh:
@@ -291,6 +293,8 @@ class Adapter(BaseAdapter):
                 )
                 if self.params.get("sea_cap_gamma") is not None:
                     result["sea_cap_gamma"] = float(self.params["sea_cap_gamma"])
+                if self.controller.budget_feedback is not None:
+                    result.update(self.controller.budget_feedback.metrics(self.refresh_steps[-1]))
         if self.feedback is not None:
             result.update(projection_mode=self.projection_mode, projection=self.feedback.metrics())
         if self.variant in ("idea2", "idea4"):

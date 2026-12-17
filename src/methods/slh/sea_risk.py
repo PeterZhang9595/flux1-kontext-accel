@@ -128,6 +128,48 @@ def distances(current, reference, weights):
     return torch.cat([full.reshape(1), (weights @ diff) / (weights @ scale).clamp_min(1e-12)])
 
 
+class BudgetFeedback:
+    """Run a virtual raw SEA counter on the same indicators, with its own resets."""
+
+    def __init__(self, eta, virtual_threshold):
+        if not 0 < eta < 0.5 or not math.isfinite(virtual_threshold) or virtual_threshold <= 0:
+            raise ValueError("Expected 0 < budget eta < 0.5 and a positive finite virtual SEA threshold.")
+        self.eta = eta
+        self.virtual_threshold = virtual_threshold
+        self.distance = 0.0
+        self.virtual_steps = [1]  # Both policies force the first and final steps.
+        self.balance = 0
+        self.advanced = []
+        self.deferred = []
+
+    def decide(self, step, delta, score, base_refresh):
+        # Compute the decision before either policy counts the current step.
+        self.previous_balance = self.balance
+        self.cutoff = 1.0 + self.eta * max(-2, min(2, self.previous_balance))
+        actual = base_refresh  # Retain raw cold start and non-finite fallback.
+        if score is not None and math.isfinite(score):
+            actual = score >= self.cutoff
+            if actual != base_refresh:
+                (self.advanced if actual else self.deferred).append(step)
+
+        self.distance += delta
+        virtual = not math.isfinite(self.distance) or self.distance >= self.virtual_threshold
+        if virtual:
+            self.virtual_steps.append(step)
+            self.distance = 0.0
+        self.balance += int(actual) - int(virtual)
+        return actual
+
+    def metrics(self, terminal):
+        return dict(
+            sea_budget_eta=self.eta,
+            sea_virtual_threshold=self.virtual_threshold,
+            sea_virtual_steps=[*self.virtual_steps, terminal],
+            sea_advanced_steps=self.advanced,
+            sea_deferred_steps=self.deferred,
+        )
+
+
 class SeaController:
     def __init__(self, ctx, grid, params):
         mode = params["sea_mode"]
@@ -152,6 +194,12 @@ class SeaController:
             self.risk = Risk(mode, *settings)
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
+        self.budget_feedback = None
+        eta = float(params.get("sea_budget_eta", 0.0))
+        if eta:
+            if mode != "blend" or cap is not None or self.threshold != 1 or not 0 < self.risk.beta < 1:
+                raise ValueError("Budget feedback requires normalized uncapped Blend with 0 < beta < 1.")
+            self.budget_feedback = BudgetFeedback(eta, float(params.get("sea_virtual_threshold") or 0))
         if ctx.latents.shape[0] != 1 or ctx.do_true_cfg:
             raise ValueError("Online SEA calibration requires batch 1 and distilled guidance.")
         self.reference = align_reference(ctx, grid) if mode != "global" else None
@@ -170,7 +218,7 @@ class SeaController:
             values.append(self.weights[0].mean().reshape(1))
         self.pending = torch.cat(values) if values else None
 
-    def decide(self, current, previous):
+    def decide(self, current, previous, step):
         delta = distances(current.flatten(2)[0].T, previous.flatten(2)[0].T, self.weights)
         packed = delta if self.pending is None else torch.cat([delta, self.pending])
         values = packed.tolist()
@@ -187,8 +235,12 @@ class SeaController:
             self.distance[key] = self.distance.get(key, 0.0) + change
         score = self.risk.score(self.distance, self.mass)
         if score is None:
-            return not math.isfinite(self.distance["full"]) or self.distance["full"] >= self.raw_threshold
-        if self.risk.split(self.mass):
-            self.split_steps += 1
-            self.local_bg_steps += int(self.risk.local_bg)
-        return not math.isfinite(score) or score >= self.threshold
+            refresh = not math.isfinite(self.distance["full"]) or self.distance["full"] >= self.raw_threshold
+        else:
+            if self.risk.split(self.mass):
+                self.split_steps += 1
+                self.local_bg_steps += int(self.risk.local_bg)
+            refresh = not math.isfinite(score) or score >= self.threshold
+        if self.budget_feedback is not None:
+            return self.budget_feedback.decide(step, values[0], score, refresh)
+        return refresh

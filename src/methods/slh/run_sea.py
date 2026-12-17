@@ -87,8 +87,10 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
     return threshold, closest / len(samples)
 
 
-def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None):
+def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0):
     samples = data["samples"]
+    if budget_eta and (not 0 < budget_eta < 0.5 or mode != "blend" or not 0 < beta < 1 or cap is not None):
+        raise ValueError("Budget feedback requires uncapped Blend, 0 < beta < 1 and 0 < eta < 0.5.")
     if cap is not None and (not math.isfinite(cap) or cap < 1):
         raise ValueError("Cap gamma must be finite and at least 1.")
     if cap is not None and (mode != "blend" or beta in (0, 1)):
@@ -124,6 +126,16 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None):
     # uncapped, so both scales reproduce the previous round's values.
     if cap is not None:
         params["sea_cap_gamma"] = cap
+    if budget_eta:
+        # Standalone raw SEA uses its own cutoff, before Blend's joint rescaling.
+        # Any proxy offset applies to the actual Blend only.
+        if target is None:
+            virtual_threshold = data["threshold"]
+        elif offset:
+            virtual_threshold, _ = estimate(samples, "raw", data["ema"], 0.5, data["min_mass"], target)
+        else:
+            virtual_threshold = raw_scale
+        params.update(sea_budget_eta=budget_eta, sea_virtual_threshold=virtual_threshold)
     return params, approx
 
 
@@ -135,6 +147,8 @@ def run(mode, params, baseline, reference, target=None):
         cap = params.get("sea_cap_gamma")
         if cap is not None:
             tag += "_cap" + str(cap).replace(".", "p")
+        if params.get("sea_budget_eta"):
+            tag += "_eta" + str(params["sea_budget_eta"]).replace(".", "p")
     pattern = f"*__slh__{tag}__kontext_bench__smoketest"
     root = Path("experiments")
     before = set(root.glob(pattern))
@@ -165,11 +179,20 @@ def run(mode, params, baseline, reference, target=None):
     )
 
     return read_result(
-        folder, mode, target, baseline, reference, params["sea_mode"], params.get("sea_cap_gamma")
+        folder,
+        mode,
+        target,
+        baseline,
+        reference,
+        params["sea_mode"],
+        params.get("sea_cap_gamma"),
+        params.get("sea_budget_eta", 0.0),
     )
 
 
-def read_result(folder, mode, target, baseline, reference, expected_mode, expected_cap=None):
+def read_result(
+    folder, mode, target, baseline, reference, expected_mode, expected_cap=None, expected_eta=0.0
+):
     summary = json.loads((folder / "metrics.json").read_text(encoding="utf8"))
     if summary.get("baseline_exp_id") != baseline.name:
         raise ValueError(f"{folder} was evaluated against a different baseline.")
@@ -201,6 +224,19 @@ def read_result(folder, mode, target, baseline, reference, expected_mode, expect
             raise ValueError(f"Expected {expected_mode} without smoothing in {folder}.")
         if metrics.get("sea_cap_gamma") != expected_cap:
             raise ValueError(f"Expected Blend cap {expected_cap} in {folder}.")
+        if metrics.get("sea_budget_eta", 0.0) != expected_eta:
+            raise ValueError(f"Expected budget eta {expected_eta} in {folder}.")
+    if expected_eta:
+        print("Budget feedback on the current trajectory (one-based steps vs fixed cutoff)")
+        counts = []
+        for sid, row in perf.items():
+            m = row["method_metrics"]
+            counts.append(len(m["sea_virtual_steps"]))
+            print(
+                f"{sid} virtual={counts[-1]} actual={len(anchors[sid])} "
+                f"advanced={m['sea_advanced_steps']} deferred={m['sea_deferred_steps']}"
+            )
+        print(f"Mean virtual NFE={mean(counts):.2f}")
     return dict(
         mode=mode,
         target=target,
@@ -264,11 +300,18 @@ def main():
         "Proxy calibration stays uncapped, so both scales match the previous Blend run.",
     )
     p.add_argument(
+        "--budget-eta",
+        type=float,
+        default=0.0,
+        help="Uncapped Blend only. Adjust cutoff by eta per excess refresh, clipped at +/-2 refreshes.",
+    )
+    p.add_argument(
         "--compare-raw",
         nargs="+",
         metavar="TAG",
         help="Compare to previous raw SEA runs without rerunning them.",
     )
+    p.add_argument("--compare-blend", metavar="TAG", help="Reuse a plain Blend run as a control.")
     p.add_argument("--targets", type=int, nargs="+", help="Target mean full forwards, e.g. 15 14.")
     p.add_argument(
         "--proxy-offset",
@@ -280,6 +323,13 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if args.budget_eta and (
+        not 0 < args.budget_eta < 0.5
+        or set(args.modes) != {"blend"}
+        or not 0 < args.beta < 1
+        or args.cap_gamma is not None
+    ):
+        p.error("--budget-eta requires --modes blend, 0 < beta < 1, 0 < eta < 0.5 and no cap.")
     if not 0 <= args.beta <= 1:
         p.error("--beta must be in [0,1].")
     if args.cap_gamma is not None and (
@@ -322,20 +372,26 @@ def main():
             or any(s["sample_id"] in ref for s in samples)
         ):
             p.error("Expected 10 disjoint 50-step reference samples.")
-        for tag in dict.fromkeys(args.compare_raw or []):
+        controls = [(tag, "raw") for tag in dict.fromkeys(args.compare_raw or [])]
+        if args.compare_blend:
+            controls.append((args.compare_blend, "blend"))
+        for tag, expected_mode in controls:
             folders = sorted(Path("experiments").glob(f"*__slh__{tag}__kontext_bench__smoketest"))
             folder = next((d for d in reversed(folders) if (d / "metrics.json").is_file()), None)
             if folder is None:
                 p.error(f"No evaluated SeaCache run for tag {tag}.")
             print(f"Reusing {folder}", flush=True)
-            comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, "raw"))
+            comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, expected_mode))
     plans = {}
     for target in dict.fromkeys(args.targets or [None]):
         for mode in dict.fromkeys(args.modes):
-            params, approx = plan(data, mode, target, offsets.get(mode, 0.0), args.beta, args.cap_gamma)
+            params, approx = plan(
+                data, mode, target, offsets.get(mode, 0.0), args.beta, args.cap_gamma, args.budget_eta
+            )
             plans[target, mode] = params
+            label = "pre-feedback proxy" if args.budget_eta else "proxy"
             print(
-                f"{mode} target={target or 'original'}: proxy NFE={approx:.2f}, params={params}", flush=True
+                f"{mode} target={target or 'original'}: {label} NFE={approx:.2f}, params={params}", flush=True
             )
     if not args.run:
         return

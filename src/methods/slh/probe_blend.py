@@ -35,6 +35,13 @@ class TraceBlend(Adapter):
         a = c.distance["full"] / risk.raw_scale
         b = None if prediction is None else prediction / risk.hybrid_scale
         cold = score is None
+        feedback = c.budget_feedback
+        if feedback is not None:
+            row.update(
+                budget_delta=feedback.previous_balance,
+                cutoff=None if cold else feedback.cutoff,
+                virtual_refresh=feedback.virtual_steps[-1] == step,
+            )
         mean = None if a is None or b is None else (1 - risk.beta) * a + risk.beta * b
         row.update(
             phase="cold" if cold else "blend",
@@ -71,7 +78,7 @@ def trigger_label(row, beta, cap):
     terms = [((1 - beta) * a + beta * b, blend_label)]
     if cap is not None:
         terms.extend([(a / cap, "cap:SEA"), (b / cap, "cap:Hybrid")])
-    if not any(value >= 1 - 1e-12 for value, _ in terms):
+    if not any(value >= row.get("cutoff", 1.0) - 1e-12 for value, _ in terms):
         return "?"
     primary = max(terms, key=lambda item: item[0])[1]
     return primary
@@ -137,6 +144,8 @@ def show(sample, gammas, beta=0.5, cap=None):
             else ""
         )
         label = trigger_label(r, beta, cap)
+        if r.get("cutoff") is not None:
+            extra += f" C={r['budget_delta']:+d} cutoff={r['cutoff']:.3f} virtual={int(r['virtual_refresh'])}"
         print(f"{prefix} {scores} {gains}  {region}  {label}{extra}{mark}")
 
     def summarize(candidates, title):
