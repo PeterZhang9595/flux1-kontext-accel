@@ -8,12 +8,13 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-from .sea_risk import DEFAULT_MODES, MODES, BlendedRisk, Risk
+from src.config import load_config
+from .sea_risk import DEFAULT_MODES, MODES, BlendedRisk, Risk, trend_distance
 
 BASE = Path("experiments/20261207_011912__baseline__50steps__kontext_bench__smoketest")
 
 
-def increments(rows, risk):
+def _clock(rows, risk, trend=None):
     """Freeze masks and gain updates on logged anchors. Never read a skip error."""
     forced = 2  # first and terminal
     changes = []
@@ -31,16 +32,24 @@ def increments(rows, risk):
             change = score - previous
             if not math.isfinite(change) or change < -1e-8:
                 raise ValueError("Invalid cumulative risk in probe.")
-            changes.append(max(0.0, change))
+            # Only the underlying distance is additive. The current trend can
+            # decrease, so apply it to the entire running sum at decision time.
+            scale = trend[row["step"]] if trend is not None else 1.0
+            changes.append((max(0.0, change), scale))
             previous = score
         if row["refresh"]:
             if risk is not None:
-                risk.observe(d, row["error"], mass)
+                risk.observe(trend_distance(d, trend, row["step"]), row["error"], mass)
             previous = 0.0
     return forced, changes
 
 
-def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None):
+def increments(rows, risk):
+    forced, changes = _clock(rows, risk)
+    return forced, [delta for delta, _ in changes]
+
+
+def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None, trend=None):
     # Approximate the new clock with additive increments on the old trajectory.
     # A real new refresh changes the mask, state and gains, so always report actual NFE.
     def new_risk():
@@ -50,7 +59,7 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
             return BlendedRisk(ema, loss_ema, min_mass, *blend)
         return Risk(mode, ema, loss_ema, min_mass)
 
-    traces = [increments(s["rows"], new_risk()) for s in samples]
+    traces = [_clock(s["rows"], new_risk(), trend) for s in samples]
     target = sum(len(s["anchors"]) for s in samples) if target_nfe is None else target_nfe * len(samples)
 
     def count(threshold):
@@ -58,14 +67,16 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
         for forced, changes in traces:
             total += forced
             acc = 0.0
-            for change in changes:
+            for change, scale in changes:
                 acc += change
-                if acc >= threshold:
+                if acc * scale >= threshold:
                     total += 1
                     acc = 0.0
         return total
 
-    low, high = 0.0, 1.0 + max(sum(v) for _, v in traces)
+    low, high = 0.0, 1.0 + max(
+        sum(delta for delta, _ in v) * max((scale for _, scale in v), default=1.0) for _, v in traces
+    )
     if not count(high) < target <= count(0):
         raise ValueError(f"Requested proxy NFE out of range for {mode}.")
 
@@ -139,6 +150,37 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     return params, approx
 
 
+def gain_plans(data, report, target=15):
+    """Three-way ablation on the same calibration data, with no Blend, cap or feedback."""
+    ids = {s["sample_id"] for s in data["samples"]}
+    results = report["results"]
+    for key in ("fixed", "trend+fixed"):
+        if set(results[key]["folds"]) != ids or results[key]["refit_rates"] != [1.0]:
+            raise ValueError("Expected the same held-out images and alpha=1 for fixed and trend+fixed.")
+    steps = data["steps"]
+    curve = {int(k): float(v) for k, v in report["refit_trend"].items()}
+    if set(curve) != set(range(2, steps)) or not all(math.isfinite(g) and g > 0 for g in curve.values()):
+        raise ValueError("Expected a positive trend for every non-forced step.")
+    trend = [curve.get(t, 1.0) for t in range(steps + 1)]
+    raw, raw_nfe = plan(data, "raw")
+    yield "raw_gain", None, raw, raw_nfe
+    for name, profile in (("hybrid_fixed", None), ("hybrid_trend", trend)):
+        threshold, approx = estimate(
+            data["samples"], "hybrid", 1.0, 0.5, data["min_mass"], target, trend=profile
+        )
+        params = dict(
+            raw,
+            sea_mode="hybrid",
+            sea_ema=1.0,
+            sea_loss_ema=0.5,
+            sea_min_mass=data["min_mass"],
+            sea_risk_threshold=threshold,
+        )
+        if profile is not None:
+            params["sea_gain_trend"] = profile
+        yield name, target, params, approx
+
+
 def run(mode, params, baseline, reference, target=None):
     tag = f"sea_{mode}_v1" if target is None else f"sea_{mode}_nfe{target}"
     if mode == "blend":
@@ -193,6 +235,8 @@ def run(mode, params, baseline, reference, target=None):
 def read_result(
     folder, mode, target, baseline, reference, expected_mode, expected_cap=None, expected_eta=0.0
 ):
+    snapshot = folder / "config_resolved.yaml"
+    offload = load_config(snapshot)["model"].get("offload_mode", "none") if snapshot.is_file() else None
     summary = json.loads((folder / "metrics.json").read_text(encoding="utf8"))
     if summary.get("baseline_exp_id") != baseline.name:
         raise ValueError(f"{folder} was evaluated against a different baseline.")
@@ -239,6 +283,7 @@ def read_result(
         print(f"Mean virtual NFE={mean(counts):.2f}")
     return dict(
         mode=mode,
+        offload=offload,
         target=target,
         nfe=mean(map(len, anchors.values())),
         denoise_ms=mean(r["timings_ms"]["denoise_ms"] for r in perf.values()),
@@ -272,14 +317,19 @@ def compare_raw(raw, candidate):
                 new["psnr"] - old["psnr"],
             )
         )
-    print(f"\n{candidate['mode']} target={candidate['target']} vs {raw['mode']} (candidate minus raw)")
+    print(f"\n{candidate['mode']} target={candidate['target']} vs {raw['mode']} (candidate minus control)")
     print("sample        NFE old/new  gap old/new    dLPIPS    dSSIM    dPSNR")
     for dl, sid, n0, n1, g0, g1, ds, dp in sorted(rows, reverse=True):
         print(f"{sid:<13} {n0:4}/{n1:<4}    {g0:3}/{g1:<3}   {dl:+9.5f} {ds:+8.5f} {dp:+8.3f}")
+    if candidate["offload"] is not None and raw["offload"] == candidate["offload"]:
+        timing = (
+            f"total time={candidate['total_ms']/raw['total_ms'] - 1:+.2%} "
+            f"denoise time={candidate['denoise_ms']/raw['denoise_ms'] - 1:+.2%}"
+        )
+    else:
+        timing = f"timing comparison omitted (offload: {raw['offload']} vs {candidate['offload']})"
     print(
-        f"NFE saved={raw['nfe'] - candidate['nfe']:+.2f} "
-        f"total time={candidate['total_ms']/raw['total_ms'] - 1:+.2%} "
-        f"denoise time={candidate['denoise_ms']/raw['denoise_ms'] - 1:+.2%} "
+        f"NFE saved={raw['nfe'] - candidate['nfe']:+.2f} {timing} "
         f"dLPIPS={mean(row[0] for row in rows):+.5f} "
         f"dSSIM={candidate['ssim'] - raw['ssim']:+.5f} dPSNR={candidate['psnr'] - raw['psnr']:+.3f} "
         f"LPIPS wins={sum(row[0] < 0 for row in rows)}/{len(rows)}"
@@ -289,6 +339,9 @@ def compare_raw(raw, candidate):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trace", type=Path)
+    p.add_argument(
+        "--gain-cv", type=Path, help="Run raw SEA, Hybrid alpha=1, and Hybrid alpha=1 + refit trend."
+    )
     p.add_argument("--modes", choices=MODES, nargs="+", default=DEFAULT_MODES)
     p.add_argument(
         "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
@@ -323,6 +376,16 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if args.gain_cv and (
+        args.modes != DEFAULT_MODES
+        or args.targets
+        or args.proxy_offset
+        or args.cap_gamma
+        or args.budget_eta
+        or args.compare_raw
+        or args.compare_blend
+    ):
+        p.error("--gain-cv defines its own three methods and budgets.")
     if args.budget_eta and (
         not 0 < args.budget_eta < 0.5
         or set(args.modes) != {"blend"}
@@ -383,16 +446,32 @@ def main():
             print(f"Reusing {folder}", flush=True)
             comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, expected_mode))
     plans = {}
-    for target in dict.fromkeys(args.targets or [None]):
-        for mode in dict.fromkeys(args.modes):
-            params, approx = plan(
-                data, mode, target, offsets.get(mode, 0.0), args.beta, args.cap_gamma, args.budget_eta
-            )
+    if args.gain_cv:
+        offload = load_config("configs/methods/slh.yaml")["model"]["offload_mode"]
+        if offload != "preencode_offload_text":
+            p.error("Gain ablation expects model.offload_mode=preencode_offload_text.")
+        print(f"Gain ablation: model.offload_mode={offload}", flush=True)
+        report = json.loads(args.gain_cv.read_text(encoding="utf8"))
+        if Path(report["source"]).name != args.trace.name:
+            p.error("The gain report was produced from a different probe.")
+        for mode, target, params, approx in gain_plans(data, report):
             plans[target, mode] = params
-            label = "pre-feedback proxy" if args.budget_eta else "proxy"
             print(
-                f"{mode} target={target or 'original'}: {label} NFE={approx:.2f}, params={params}", flush=True
+                f"{mode}: proxy NFE={approx:.2f}, threshold={params.get('sea_risk_threshold', params['threshold'])}",
+                flush=True,
             )
+    else:
+        for target in dict.fromkeys(args.targets or [None]):
+            for mode in dict.fromkeys(args.modes):
+                params, approx = plan(
+                    data, mode, target, offsets.get(mode, 0.0), args.beta, args.cap_gamma, args.budget_eta
+                )
+                plans[target, mode] = params
+                label = "pre-feedback proxy" if args.budget_eta else "proxy"
+                print(
+                    f"{mode} target={target or 'original'}: {label} NFE={approx:.2f}, params={params}",
+                    flush=True,
+                )
     if not args.run:
         return
     results = []
@@ -410,6 +489,12 @@ def main():
     for r in results:
         for raw in comparisons:
             compare_raw(raw, r)
+    if args.gain_cv:
+        raw, fixed, trend = results
+        compare_raw(raw, fixed)
+        compare_raw(raw, trend)
+        compare_raw(fixed, trend)
+        return
     for a, b in zip(results, results[1:]):
         if a["target"] != b["target"]:
             continue

@@ -172,7 +172,7 @@ def preview(costs, budget, prefix, weight):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/baseline.yaml")
+    parser.add_argument("--config", default="configs/methods/slh.yaml")
     parser.add_argument("--dataset", default="kontext_bench")
     parser.add_argument("--data-root", type=Path, default=Path("benchmarks/data"))
     parser.add_argument("--num-samples", type=int, default=10)

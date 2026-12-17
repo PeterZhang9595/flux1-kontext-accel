@@ -288,6 +288,8 @@ class Adapter(BaseAdapter):
             if self.controller is not None:
                 result.update(
                     sea_risk_threshold=self.controller.threshold,
+                    sea_ema=self.controller.risk.ema,
+                    sea_trend_enabled=self.controller.trend is not None,
                     sea_split_steps=self.controller.split_steps,
                     sea_local_bg_steps=self.controller.local_bg_steps,
                 )

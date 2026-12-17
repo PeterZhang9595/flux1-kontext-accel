@@ -239,6 +239,11 @@ def main():
         if folder is None:
             p.error("Cannot find the previous Blend run. Supply --exp-dir.")
     cfg = load_config(folder / "config_resolved.yaml")
+    # Keep the recorded scheduling parameters but use the current SLH memory policy.
+    offload = load_config("configs/methods/slh.yaml")["model"]["offload_mode"]
+    if cfg["model"].get("offload_mode", "none") != offload:
+        print(f"Replaying historical settings with model.offload_mode={offload}")
+    cfg["model"]["offload_mode"] = offload
     params = cfg["method"]["params"]
     if (
         params.get("variant") != "seacache"

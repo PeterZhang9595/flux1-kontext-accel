@@ -170,6 +170,13 @@ class BudgetFeedback:
         )
 
 
+def trend_distance(distance, trend, step):
+    """Apply g(t) to the whole interval distance, never to individual increments."""
+    if trend is None:
+        return distance
+    return {key: value * trend[step] for key, value in distance.items()}
+
+
 class SeaController:
     def __init__(self, ctx, grid, params):
         mode = params["sea_mode"]
@@ -194,6 +201,15 @@ class SeaController:
             self.risk = Risk(mode, *settings)
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
+        self.trend = params.get("sea_gain_trend")
+        if self.trend is not None:
+            self.trend = tuple(map(float, self.trend))
+            if (
+                mode != "hybrid"
+                or len(self.trend) != len(ctx.timesteps) + 1
+                or not all(math.isfinite(g) and g > 0 for g in self.trend)
+            ):
+                raise ValueError("Hybrid needs a positive one-based gain trend matching the step count.")
         self.budget_feedback = None
         eta = float(params.get("sea_budget_eta", 0.0))
         if eta:
@@ -226,14 +242,16 @@ class SeaController:
         if self.pending is not None:
             if self.distance:
                 # Old distances, old anchor mask, refresh error on that same mask.
-                self.risk.observe(self.distance, dict(zip(REGIONS, values[n : n + n])), self.mass)
+                # The pending error was measured on the previous refresh step.
+                observed = trend_distance(self.distance, self.trend, step - 1)
+                self.risk.observe(observed, dict(zip(REGIONS, values[n : n + n])), self.mass)
             self.distance = {}
             if self.weights is not None:
                 self.mass = values[-1]
             self.pending = None
         for key, change in zip(REGIONS, values[:n]):
             self.distance[key] = self.distance.get(key, 0.0) + change
-        score = self.risk.score(self.distance, self.mass)
+        score = self.risk.score(trend_distance(self.distance, self.trend, step), self.mass)
         if score is None:
             refresh = not math.isfinite(self.distance["full"]) or self.distance["full"] >= self.raw_threshold
         else:

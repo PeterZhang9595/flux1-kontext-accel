@@ -269,7 +269,7 @@ def main():
     parser.add_argument("--data-root", type=Path, default=Path("benchmarks/data"))
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    cfg = load_config("configs/baseline.yaml")
+    cfg = load_config("configs/methods/slh.yaml")
     steps = sorted(set(args.steps))
     through = args.through if args.through is not None else max(steps)
     if args.num_samples < 1 or not (2 <= min(steps) <= max(steps) <= through <= cfg["pipeline"]["num_inference_steps"]):

@@ -5,7 +5,7 @@ import unittest
 from .compare_sea import replay
 from .probe_blend import side_of, trigger_label
 from .probe_sea import forecast, spearman, summarize
-from .run_sea import estimate, increments, plan
+from .run_sea import _clock, estimate, increments, plan
 from .sea_risk import BlendedRisk, BudgetFeedback, Risk
 
 
@@ -82,6 +82,18 @@ class TestSeaProbe(unittest.TestCase):
 
 
 class TestSeaRisk(unittest.TestCase):
+    def test_trend_can_fall_within_a_reuse_interval(self):
+        rows = [observation(2, 2, True), observation(3, 99), observation(4, 99)]
+        rows[2]["distance"] = {k: 2 * v for k, v in rows[1]["distance"].items()}
+        # Observed gain is 2 / g(2) = 1. Scores decrease from 2 to 1 despite rising distance.
+        curve = [1, 1, 2, 4, 1]
+        forced, changes = _clock(rows, Risk("global", ema=1.0), curve)
+        self.assertEqual(forced, 3)
+        self.assertEqual(changes, [(0.5, 4), (0.5, 1)])
+        threshold, nfe = estimate([dict(rows=rows)], "global", 1.0, 0.5, 0.05, 4, trend=curve)
+        self.assertEqual(nfe, 4)
+        self.assertTrue(0.5 < threshold <= 2)
+
     def test_budget_uses_previous_counts_and_an_independent_virtual_clock(self):
         feedback = BudgetFeedback(0.1, 1.0)
         # Actual refresh at 2 must not reset the raw distance. At 3 the
