@@ -34,7 +34,7 @@ method:
     power_exp: 2.0
     # variant=seacache only. Raw uses threshold throughout, others use it for cold start.
     sea_mode: raw  # raw | global | asymmetric | hybrid | blend
-    sea_prefix: 1  # Hybrid only. Force steps 1..p while still observing cache errors.
+    sea_prefix: 1  # Hybrid or Blend without budget feedback. Observe errors throughout forced steps 1..p.
     sea_risk_threshold: null  # relative velocity error, or 1 for normalized blend
     # run_sea fits both scales on the held-out probe for the requested mean NFE.
     sea_beta: 0.5  # Hybrid weight in blend; raw SEA has weight 1 - beta

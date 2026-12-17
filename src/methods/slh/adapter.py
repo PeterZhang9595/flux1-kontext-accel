@@ -44,8 +44,10 @@ class Adapter(BaseAdapter):
             raise ValueError("Invalid SEA threshold.")
         self.sea_mode = p.get("sea_mode", "raw")
         self.sea_prefix = int(p.get("sea_prefix", 1))
-        if self.sea_prefix < 1 or (self.sea_prefix > 1 and self.sea_mode != "hybrid"):
-            raise ValueError("A forced SEA prefix requires sea_mode=hybrid and a positive length.")
+        if self.sea_prefix < 1 or (self.sea_prefix > 1 and self.sea_mode not in ("hybrid", "blend")):
+            raise ValueError("A forced SEA prefix requires Hybrid or Blend and a positive length.")
+        if self.sea_prefix > 1 and float(p.get("sea_budget_eta", 0.0)):
+            raise ValueError("SEA prefix cannot override the budget feedback counter.")
         if float(p.get("sea_budget_eta", 0.0)) and self.sea_mode != "blend":
             raise ValueError("sea_budget_eta requires sea_mode=blend.")
         if self.sea_mode not in MODES or (self.sea_mode != "raw" and self.variant != "seacache"):

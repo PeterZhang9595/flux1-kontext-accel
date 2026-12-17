@@ -177,7 +177,7 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     return params, approx
 
 
-def integral_plans(data, modes, targets, beta):
+def integral_plans(data, modes, targets, beta, prefix=1):
     """Refit the per-increment curve and calibrate raw, Hybrid and joint thresholds."""
     from .tune_sea import calibrate_integral
 
@@ -185,7 +185,8 @@ def integral_plans(data, modes, targets, beta):
     for target in dict.fromkeys(targets):
         for mode in dict.fromkeys(modes):
             params, approx = plan(weighted, mode, target, beta=beta)
-            params.update(sea_step_weights=weights, budget_steps=target)
+            # Hold the original calibration fixed to isolate the effect of the prefix.
+            params.update(sea_step_weights=weights, budget_steps=target, sea_prefix=prefix)
             yield f"{mode}_integral", target, params, approx
 
 
@@ -238,6 +239,8 @@ def run(mode, params, baseline, reference, target=None):
             tag += "_cap" + str(cap).replace(".", "p")
         if params.get("sea_budget_eta"):
             tag += "_eta" + str(params["sea_budget_eta"]).replace(".", "p")
+    if mode in ("hybrid_integral", "blend_integral") and params.get("sea_prefix", 1) > 1:
+        tag += f"_p{params['sea_prefix']}"
     pattern = f"*__slh__{tag}__kontext_bench__smoketest"
     root = Path("experiments")
     before = set(root.glob(pattern))
@@ -341,7 +344,7 @@ def read_result(
             )
         print(f"Mean virtual NFE={mean(counts):.2f}")
     return dict(
-        mode=mode,
+        mode=f"{mode}_p{expected_prefix}" if mode.endswith("_integral") and expected_prefix > 1 else mode,
         offload=offload,
         target=target,
         nfe=mean(map(len, anchors.values())),
@@ -402,7 +405,8 @@ def main():
         "--gain-cv", type=Path, help="Run raw SEA, Hybrid alpha=1, and Hybrid alpha=1 + refit trend."
     )
     p.add_argument(
-        "--gain-prefix", type=int, default=1, help="Force the first P Hybrid refreshes within the 15 NFE target."
+        "--gain-prefix", type=int, default=1,
+        help="Force steps 1..P. Integral Trend keeps the no-prefix thresholds. Gain CV refits them."
     )
     p.add_argument(
         "--blend-trend", action="store_true",
@@ -450,7 +454,7 @@ def main():
         if args.modes == DEFAULT_MODES:
             args.modes = ["blend"]
         if (
-            args.gain_cv or args.blend_trend or args.gain_prefix != 1 or args.proxy_offset
+            args.gain_cv or args.blend_trend or args.proxy_offset
             or args.cap_gamma is not None or args.budget_eta or not set(args.modes) <= {"blend", "hybrid"}
             or ("blend" in args.modes and not 0 < args.beta < 1)
         ):
@@ -458,8 +462,8 @@ def main():
         args.targets = args.targets or [15]
     if args.blend_trend and (not args.gain_cv or args.gain_prefix != 1 or not 0 < args.beta < 1):
         p.error("--blend-trend requires --gain-cv, no prefix and 0 < beta < 1.")
-    if not 1 <= args.gain_prefix <= 13 or (args.gain_prefix != 1 and not args.gain_cv):
-        p.error("--gain-prefix requires --gain-cv and a length from 1 to 13.")
+    if not 1 <= args.gain_prefix <= 13 or (args.gain_prefix != 1 and not (args.gain_cv or args.integral_trend)):
+        p.error("--gain-prefix requires --gain-cv or --integral-trend and a length from 1 to 13.")
     if args.gain_cv and (
         args.modes != DEFAULT_MODES
         or args.targets
@@ -509,6 +513,7 @@ def main():
         p.error("Supply --baseline-dir for the 50-step Kontext smoketest.")
     samples = data["samples"]
     comparisons = []
+    blend_control = None
     if args.run:
         records = (args.baseline_dir / "records.jsonl").read_text(encoding="utf8").splitlines()
         ref = {r["sample_id"]: r for r in map(json.loads, records)}
@@ -528,6 +533,8 @@ def main():
                 p.error(f"No evaluated SeaCache run for tag {tag}.")
             print(f"Reusing {folder}", flush=True)
             comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, expected_mode))
+            if expected_mode == "blend" and args.integral_trend and args.gain_prefix > 1:
+                blend_control = load_config(folder / "config_resolved.yaml")["method"]["params"]
     plans = {}
     if args.gain_cv or args.integral_trend:
         offload = load_config("configs/methods/slh.yaml")["model"]["offload_mode"]
@@ -537,10 +544,26 @@ def main():
         if any(control["offload"] != offload for control in comparisons):
             p.error("Reused controls must also use preencode_offload_text.")
     if args.integral_trend:
-        for mode, target, params, approx in integral_plans(data, args.modes, args.targets, args.beta):
+        for mode, target, params, approx in integral_plans(
+            data, args.modes, args.targets, args.beta, args.gain_prefix
+        ):
+            if mode == "blend_integral" and blend_control is not None:
+                if (
+                    blend_control.get("sea_prefix", 1) != 1
+                    or not blend_control.get("sea_step_weights")
+                    or blend_control.get("sea_beta") != args.beta
+                    or blend_control.get("budget_steps") != target
+                    or blend_control.get("sea_ema") != 1.0
+                ):
+                    p.error("Use the matching unprefixed Integral Blend run for --compare-blend.")
+                params = {k: blend_control[k] for k in params if k != "sea_prefix"}
+                params["sea_prefix"] = args.gain_prefix
+                print("Reusing the control's per-step weights and thresholds exactly.", flush=True)
             plans[target, mode] = params
+            label = "pre-prefix proxy" if args.gain_prefix > 1 else "proxy"
             print(
-                f"{mode} target={target}: proxy NFE={approx:.2f}, alpha={params['sea_ema']}, "
+                f"{mode} prefix={args.gain_prefix} target={target}: {label} NFE={approx:.2f}, "
+                f"alpha={params['sea_ema']}, "
                 f"beta={params.get('sea_beta', 1)}, threshold={params['sea_risk_threshold']:.6g}, "
                 f"raw scale={params.get('sea_raw_scale')}, hybrid scale={params.get('sea_hybrid_scale')}",
                 flush=True,
@@ -593,6 +616,14 @@ def main():
     for r in results:
         for raw in comparisons:
             compare_raw(raw, r)
+            if blend_control is not None and raw["mode"] == args.compare_blend:
+                changed = 0
+                for sid, before in raw["anchors"].items():
+                    after = r["anchors"][sid]
+                    if before != after:
+                        changed += 1
+                        print(f"{sid} anchors {before} -> {after}")
+                print(f"Changed schedules vs Integral Blend: {changed}/{len(raw['anchors'])}")
     if args.blend_trend:
         return
     if args.gain_cv:
