@@ -22,18 +22,23 @@ def _clock(rows, risk, trend=None, prefix=1):
     for row in rows:
         if row["terminal"]:
             break
-        d, mass = row["distance"], row["edit_mass"]
+        raw_d, mass = row["distance"], row["edit_mass"]
+        d = row.get("weighted_distance", raw_d)
         # Raw SEA can change its threshold from step 2. Calibrated modes
         # keep the logged cold start until their first measured gain.
         raw = 0.0
-        if trend is not None and isinstance(risk, BlendedRisk):
+        if "weighted_distance" in row and trend is not None:
+            raise ValueError("Cannot apply endpoint Trend to an already weighted trace.")
+        if "weighted_distance" in row and isinstance(risk, BlendedRisk):
+            score = risk.score(raw_d, mass, hybrid_distance=d)
+        elif trend is not None and isinstance(risk, BlendedRisk):
             # The unscaled SEA contribution must survive changes in g(t).
             raw, score = risk.components(d, mass)
             raw *= 1 - risk.beta
             if score is not None:
                 score *= risk.beta
         else:
-            score = d["full"] if risk is None else risk.score(d, mass)
+            score = raw_d["full"] if risk is None else risk.score(d, mass)
         if row["step"] <= prefix:
             # Spend this forward unconditionally. Keep learning on logged anchors
             # and subtract any pre-prefix distance if the probe skipped this step.
@@ -172,6 +177,18 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     return params, approx
 
 
+def integral_plans(data, modes, targets, beta):
+    """Refit the per-increment curve and calibrate raw, Hybrid and joint thresholds."""
+    from .tune_sea import calibrate_integral
+
+    weighted, weights = calibrate_integral(data)
+    for target in dict.fromkeys(targets):
+        for mode in dict.fromkeys(modes):
+            params, approx = plan(weighted, mode, target, beta=beta)
+            params.update(sea_step_weights=weights, budget_steps=target)
+            yield f"{mode}_integral", target, params, approx
+
+
 def gain_plans(data, report, target=15, prefix=1, blend_beta=None):
     """Run either the gain ablation or a single SEA + Hybrid Trend mixture."""
     ids = {s["sample_id"] for s in data["samples"]}
@@ -213,7 +230,7 @@ def gain_plans(data, report, target=15, prefix=1, blend_beta=None):
 
 def run(mode, params, baseline, reference, target=None):
     tag = f"sea_{mode}_v1" if target is None else f"sea_{mode}_nfe{target}"
-    if mode in ("blend", "blend_trend"):
+    if mode in ("blend", "blend_trend", "blend_integral"):
         beta = params.get("sea_beta", float(params["sea_mode"] == "hybrid"))
         tag += "_b" + str(beta).replace(".", "p")
         cap = params.get("sea_cap_gamma")
@@ -292,6 +309,11 @@ def read_result(
     anchors = {k: r["method_metrics"]["refresh_steps"] for k, r in perf.items()}
     for row in perf.values():
         metrics = row["method_metrics"]
+        if mode in ("blend_integral", "hybrid_integral") and (
+            not metrics.get("sea_integral_enabled") or metrics.get("sea_trend_enabled")
+            or metrics.get("sea_ema") != 1.0
+        ):
+            raise ValueError(f"Expected per-step weighting with alpha=1 in {folder}.")
         if expected_prefix > 1 and (
             metrics.get("prefix_used") != expected_prefix
             or metrics["refresh_steps"][:expected_prefix] != list(range(1, expected_prefix + 1))
@@ -388,6 +410,10 @@ def main():
     )
     p.add_argument("--modes", choices=MODES, nargs="+", default=DEFAULT_MODES)
     p.add_argument(
+        "--integral-trend", action="store_true",
+        help="Fit positive per-step weights from the probe and run Hybrid or Blend (default Blend, NFE 15).",
+    )
+    p.add_argument(
         "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
     )
     p.add_argument(
@@ -420,6 +446,16 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if args.integral_trend:
+        if args.modes == DEFAULT_MODES:
+            args.modes = ["blend"]
+        if (
+            args.gain_cv or args.blend_trend or args.gain_prefix != 1 or args.proxy_offset
+            or args.cap_gamma is not None or args.budget_eta or not set(args.modes) <= {"blend", "hybrid"}
+            or ("blend" in args.modes and not 0 < args.beta < 1)
+        ):
+            p.error("--integral-trend supports plain Hybrid or Blend with 0 < beta < 1 and no gain report.")
+        args.targets = args.targets or [15]
     if args.blend_trend and (not args.gain_cv or args.gain_prefix != 1 or not 0 < args.beta < 1):
         p.error("--blend-trend requires --gain-cv, no prefix and 0 < beta < 1.")
     if not 1 <= args.gain_prefix <= 13 or (args.gain_prefix != 1 and not args.gain_cv):
@@ -493,16 +529,26 @@ def main():
             print(f"Reusing {folder}", flush=True)
             comparisons.append(read_result(folder, tag, None, args.baseline_dir, ref, expected_mode))
     plans = {}
-    if args.gain_cv:
+    if args.gain_cv or args.integral_trend:
         offload = load_config("configs/methods/slh.yaml")["model"]["offload_mode"]
         if offload != "preencode_offload_text":
             p.error("Gain ablation expects model.offload_mode=preencode_offload_text.")
         print(f"Gain ablation: model.offload_mode={offload}", flush=True)
+        if any(control["offload"] != offload for control in comparisons):
+            p.error("Reused controls must also use preencode_offload_text.")
+    if args.integral_trend:
+        for mode, target, params, approx in integral_plans(data, args.modes, args.targets, args.beta):
+            plans[target, mode] = params
+            print(
+                f"{mode} target={target}: proxy NFE={approx:.2f}, alpha={params['sea_ema']}, "
+                f"beta={params.get('sea_beta', 1)}, threshold={params['sea_risk_threshold']:.6g}, "
+                f"raw scale={params.get('sea_raw_scale')}, hybrid scale={params.get('sea_hybrid_scale')}",
+                flush=True,
+            )
+    elif args.gain_cv:
         report = json.loads(args.gain_cv.read_text(encoding="utf8"))
         if Path(report["source"]).name != args.trace.name:
             p.error("The gain report was produced from a different probe.")
-        if any(control["offload"] != offload for control in comparisons):
-            p.error("Reused raw controls must also use preencode_offload_text.")
         blend_beta = args.beta if args.blend_trend else None
         for mode, target, params, approx in gain_plans(data, report, prefix=args.gain_prefix, blend_beta=blend_beta):
             if mode == "raw_gain" and args.compare_raw:

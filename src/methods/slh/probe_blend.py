@@ -30,8 +30,8 @@ class TraceBlend(Adapter):
         c = self.controller
         risk = c.risk
         scale = c.trend[step] if c.trend is not None else 1.0
-        score = risk.score(c.distance, c.mass, scale)
-        a, b = risk.components(c.distance, c.mass, scale)
+        score = risk.score(c.distance, c.mass, scale, hybrid_distance=c.weighted_distance)
+        a, b = risk.components(c.distance, c.mass, scale, hybrid_distance=c.weighted_distance)
         cold = score is None
         feedback = c.budget_feedback
         if feedback is not None:
@@ -49,6 +49,7 @@ class TraceBlend(Adapter):
             blend=score,
             max_score=None if cold else max(a, b),
             distance=c.distance.copy(),
+            weighted_distance=None if c.weighted_distance is None else c.weighted_distance.copy(),
             gains=risk.gains.copy(),
             edit_mass=c.mass,
             split=risk.split(c.mass),

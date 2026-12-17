@@ -42,6 +42,7 @@ method:
     sea_hybrid_scale: null
     sea_ema: 0.5
     sea_gain_trend: null  # Hybrid branch in hybrid or blend, g(t) indexed by one-based step
+    sea_step_weights: null  # Alternative to sea_gain_trend. Weight each distance increment before summing.
     sea_loss_ema: 0.5
     sea_min_mass: 0.05
     # Blend only. If set (>=1), refresh when normalized SEA or Hybrid score reaches it.

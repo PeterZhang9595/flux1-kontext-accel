@@ -1,12 +1,17 @@
 """Training-free forecasting invariants. No model or dataset required."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
 
 from .compare_sea import replay
 from .probe_blend import side_of, trigger_label
 from .probe_sea import forecast, spearman, summarize
-from .run_sea import _clock, estimate, gain_plans, increments, plan
-from .sea_risk import BlendedRisk, BudgetFeedback, Risk
+from .run_sea import _clock, estimate, gain_plans, increments, integral_plans, plan
+from .sea_risk import BlendedRisk, BudgetFeedback, Risk, SeaController
+from .tune_sea import integral_trend, weighted_sample
 
 
 def observation(step, scale, refresh=False, mass=0.5, terminal=False):
@@ -79,6 +84,67 @@ class TestSeaProbe(unittest.TestCase):
         self.assertAlmostEqual(result["edit"]["ema_mae_reduction"], 1)
         self.assertIsNone(spearman([(1, 1), (1, 2), (1, 3)]))
         self.assertAlmostEqual(spearman([(1, 4), (1, 4), (2, 2), (3, 1)]), -1.0)
+
+
+class TestIntegralTrend(unittest.TestCase):
+    def test_refit_recovers_linear_step_weights_from_interval_measurements(self):
+        rows = [observation(t, 1, t in (2, 4, 6), terminal=t == 6) for t in range(2, 7)]
+        # Unit increments. The observed interval ending at 4 contains steps 3 and 4.
+        for row, distance, error in zip(rows, (1, 1, 2, 1), (1, 2, 5, 4)):
+            row["distance"]["full"] = distance
+            row["error"]["full"] = error
+        curve = integral_trend([dict(rows=rows)], 6)
+        for step in range(2, 6):
+            self.assertAlmostEqual(curve[step] / curve[2], step - 1)
+
+    def test_integral_clock_preserves_raw_and_resets_only_after_anchor(self):
+        rows = [observation(t, 2, t in (2, 4, 6), mass=0.99, terminal=t == 6) for t in range(2, 7)]
+        rows[2]["distance"] = {k: 2 * v for k, v in rows[2]["distance"].items()}
+        del rows[1]["error"], rows[3]["error"]
+        transformed = weighted_sample(dict(rows=rows), [1, 1, 2, 4, 1, 3, 1])["rows"]
+        self.assertEqual(transformed[2]["weighted_distance"], dict(full=2.5, edit=1.25, bg=3.75))
+        self.assertEqual(transformed[3]["weighted_distance"]["full"], 1.5)
+        self.assertEqual(increments(rows, None), increments(transformed, None))
+        risk = BlendedRisk(1, 0.5, 0.05, 0.5, 1, 1)
+        forced, changes = increments(transformed, risk)
+        self.assertEqual(forced, 3)
+        self.assertEqual(changes[:2], [1.25, 0.5])
+        self.assertAlmostEqual(changes[2], 0.55)  # (0.5 + 1.5 * (1 / 2.5)) / 2
+
+    def test_controller_uses_completed_weighted_interval_for_next_gain(self):
+        ctx = SimpleNamespace(timesteps=range(6), latents=torch.zeros(1), do_true_cfg=False)
+        params = dict(
+            sea_mode="blend", sea_beta=0.5, sea_ema=1.0, sea_risk_threshold=1.5,
+            sea_raw_scale=1, sea_hybrid_scale=1, sea_step_weights=[1, 1, 2, 4, 1, 3, 1],
+        )
+        with patch("src.methods.slh.sea_risk.align_reference", return_value=None):
+            controller = SeaController(ctx, None, params)
+        previous = torch.ones(1, 1, 1, 1)
+        current = previous * 1.5
+        self.assertTrue(controller.decide(current, previous, 2))
+        controller.pending = torch.tensor([1.0])
+        self.assertFalse(controller.decide(current, previous, 3))
+        self.assertTrue(controller.decide(current, previous, 4))
+        controller.pending = torch.tensor([1.0])
+        self.assertFalse(controller.decide(current, previous, 5))
+        self.assertAlmostEqual(controller.risk.gains["full"], 0.4)
+        self.assertEqual(controller.weighted_distance["full"], 1.5)
+        self.assertEqual(controller.distance["full"], 0.5)
+
+    def test_integral_plan_selects_only_requested_mode(self):
+        rows = [observation(t, 2, t in (2, 4, 6), mass=0.99, terminal=t == 6) for t in range(2, 7)]
+        rows[2]["distance"] = {k: 2 * v for k, v in rows[2]["distance"].items()}
+        rows[2]["error"]["full"] = 2.0
+        data = dict(
+            steps=6, samples=[dict(sample_id=i, rows=rows) for i in range(3)],
+            threshold=0.45, power_exp=2.0, ema=0.5, min_mass=0.05,
+        )
+        (run,) = integral_plans(data, ["blend"], [4], 0.5)
+        name, target, params, nfe = run
+        self.assertEqual((name, target, nfe), ("blend_integral", 4, 4))
+        self.assertEqual((params["sea_ema"], params["sea_beta"]), (1.0, 0.5))
+        self.assertEqual(len(params["sea_step_weights"]), 7)
+        self.assertNotIn("sea_gain_trend", params)
 
 
 class TestSeaRisk(unittest.TestCase):

@@ -104,15 +104,15 @@ class BlendedRisk(Risk):
         self.hybrid_scale = hybrid_scale
         self.cap = cap
 
-    def components(self, distance, mass, trend_scale=1.0):
+    def components(self, distance, mass, trend_scale=1.0, *, hybrid_distance=None):
         """Normalize each branch separately. Only Hybrid follows the gain trend."""
         raw = distance["full"] / self.raw_scale
-        prediction = super().score(distance, mass)
+        prediction = super().score(distance if hybrid_distance is None else hybrid_distance, mass)
         hybrid = None if prediction is None else prediction * trend_scale / self.hybrid_scale
         return raw, hybrid
 
-    def score(self, distance, mass, trend_scale=1.0):
-        raw, hybrid = self.components(distance, mass, trend_scale)
+    def score(self, distance, mass, trend_scale=1.0, *, hybrid_distance=None):
+        raw, hybrid = self.components(distance, mass, trend_scale, hybrid_distance=hybrid_distance)
         if self.beta == 0:
             return raw
         if hybrid is None:
@@ -182,6 +182,12 @@ def trend_distance(distance, trend, step):
     return {key: value * trend[step] for key, value in distance.items()}
 
 
+def add_weighted(total, delta, weight):
+    """Accumulate each region on the current anchor's mask, including the refresh step."""
+    for key, value in delta.items():
+        total[key] = total.get(key, 0.0) + weight * value
+
+
 class SeaController:
     def __init__(self, ctx, grid, params):
         mode = params["sea_mode"]
@@ -207,14 +213,23 @@ class SeaController:
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
         self.trend = params.get("sea_gain_trend")
-        if self.trend is not None:
-            self.trend = tuple(map(float, self.trend))
+        self.step_weights = params.get("sea_step_weights")
+        if self.trend is not None and self.step_weights is not None:
+            raise ValueError("Choose either endpoint Trend or per-step weighting.")
+        curve = self.trend if self.trend is not None else self.step_weights
+        if curve is not None:
+            curve = tuple(map(float, curve))
             if (
                 mode not in ("hybrid", "blend")
-                or len(self.trend) != len(ctx.timesteps) + 1
-                or not all(math.isfinite(g) and g > 0 for g in self.trend)
+                or len(curve) != len(ctx.timesteps) + 1
+                or not all(math.isfinite(g) and g > 0 for g in curve)
             ):
                 raise ValueError("Hybrid needs a positive one-based gain trend matching the step count.")
+            if self.step_weights is not None:
+                self.step_weights = curve
+            else:
+                self.trend = curve
+        self.weighted_distance = {} if self.step_weights is not None else None
         self.budget_feedback = None
         eta = float(params.get("sea_budget_eta", 0.0))
         if eta:
@@ -248,16 +263,25 @@ class SeaController:
             if self.distance:
                 # Old distances, old anchor mask, refresh error on that same mask.
                 # The pending error was measured on the previous refresh step.
-                observed = trend_distance(self.distance, self.trend, step - 1)
+                observed = self.weighted_distance
+                if observed is None:
+                    observed = trend_distance(self.distance, self.trend, step - 1)
                 self.risk.observe(observed, dict(zip(REGIONS, values[n : n + n])), self.mass)
             self.distance = {}
+            if self.weighted_distance is not None:
+                self.weighted_distance.clear()
             if self.weights is not None:
                 self.mass = values[-1]
             self.pending = None
         for key, change in zip(REGIONS, values[:n]):
             self.distance[key] = self.distance.get(key, 0.0) + change
-        if isinstance(self.risk, BlendedRisk) and self.trend is not None:
-            score = self.risk.score(self.distance, self.mass, self.trend[step])
+        if self.step_weights is not None:
+            add_weighted(self.weighted_distance, dict(zip(REGIONS, values[:n])), self.step_weights[step])
+        if isinstance(self.risk, BlendedRisk):
+            scale = self.trend[step] if self.trend is not None else 1.0
+            score = self.risk.score(self.distance, self.mass, scale, hybrid_distance=self.weighted_distance)
+        elif self.weighted_distance is not None:
+            score = self.risk.score(self.weighted_distance, self.mass)
         else:
             score = self.risk.score(trend_distance(self.distance, self.trend, step), self.mass)
         if score is None:

@@ -10,7 +10,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from .probe_sea import spearman
-from .sea_risk import Risk
+from .sea_risk import Risk, add_weighted
 
 
 def trend(samples):
@@ -29,6 +29,70 @@ def trend(samples):
     return {t: math.exp(mean(common[j] for j in (t - 1, t, t + 1) if j in common)) for t in times}
 
 
+def interval_deltas(rows):
+    """Recover one-step distances from the probe's sums since its last refresh."""
+    previous = {}
+    for row in rows:
+        if row["terminal"]:
+            break
+        distance = row["distance"]
+        delta = {k: v - previous.get(k, 0.0) for k, v in distance.items()}
+        if any(not math.isfinite(v) or v < 0 for v in delta.values()):
+            raise ValueError(f"Invalid cumulative probe distance at step {row['step']}.")
+        yield row, delta
+        previous = {} if row["refresh"] else distance
+
+
+def integral_trend(samples, steps):
+    """Fit E_k / image_scale ~ sum_{i=a+1..k} g_i d_i on complete calibration intervals.
+
+    Divide each equation by D_k to avoid giving long intervals disproportionate weight.
+    Fit positive coefficients with a second-difference penalty shared across images.
+    """
+    import numpy as np
+    from scipy.optimize import lsq_linear
+
+    n = steps - 2  # steps 2 through N-1
+    designs, labels = [], []
+    for sample in samples:
+        rows = sample["rows"]
+        if [r["step"] for r in rows] != list(range(2, steps + 1)) or not rows[-1]["terminal"]:
+            raise ValueError("Integral Trend requires complete probe trajectories.")
+        interval = np.zeros(n)
+        ratios = []
+        for row, delta in interval_deltas(rows):
+            interval[row["step"] - 2] = delta["full"]
+            distance = row["distance"]["full"]
+            if distance > 1e-8:
+                designs.append(interval / distance)
+                ratios.append(row["error"]["full"] / distance)
+            if row["refresh"]:
+                interval.fill(0)
+        if not ratios or not all(math.isfinite(x) and x >= 0 for x in ratios) or median(ratios) <= 0:
+            raise ValueError("Cannot normalize probe gains for Integral Trend.")
+        labels.extend(np.asarray(ratios) / median(ratios))
+    # One unit of curvature regularization per image, independent of calibration set size.
+    smooth = np.diff(np.eye(n), n=2, axis=0) * math.sqrt(len(samples))
+    fit = lsq_linear(
+        np.vstack([designs, smooth]), np.r_[labels, np.zeros(len(smooth))], bounds=(1e-6, np.inf)
+    )
+    if not fit.success or not np.isfinite(fit.x).all():
+        raise ValueError(f"Integral Trend fit failed: {fit.message}")
+    return [1.0, 1.0, *fit.x.tolist(), 1.0]
+
+
+def weighted_sample(sample, weights):
+    """Keep raw SEA distances intact for Blend. No error labels are needed here."""
+    total, rows = {}, []
+    for row, delta in interval_deltas(sample["rows"]):
+        add_weighted(total, delta, weights[row["step"]])
+        rows.append(dict(row, weighted_distance=total.copy()))
+        if row["refresh"]:
+            total.clear()
+    rows.append(sample["rows"][-1])
+    return dict(sample, rows=rows)
+
+
 def replay(sample, rates, min_mass, curve=None):
     """Predict first, then observe only actual refreshes. Preserve Hybrid's BG selector."""
     risk = Risk("hybrid", ema=1.0, loss_ema=0.5, min_mass=min_mass)
@@ -36,7 +100,7 @@ def replay(sample, rates, min_mass, curve=None):
     for r in sample["rows"]:
         if r["terminal"]:
             continue
-        t, mass, d = r["step"], r["edit_mass"], r["distance"]
+        t, mass, d = r["step"], r["edit_mass"], r.get("weighted_distance", r["distance"])
         if curve is not None:
             # Scaling D by g(t) makes observed gain E/(D*g(t)) and prediction c*D*g(t).
             d = {key: value * curve.get(t, 1.0) for key, value in d.items()}
@@ -66,6 +130,25 @@ def replay(sample, rates, min_mass, curve=None):
 
 def skip_mae(points):
     return mean(abs(p - y) for p, y, refresh in points if not refresh)
+
+
+def calibrate_integral(data):
+    """Print paired leave-one-image-out scores at alpha=1, then refit on all probe images."""
+    samples, steps = data["samples"], data["steps"]
+    if len(samples) < 2 or len({s["sample_id"] for s in samples}) != len(samples):
+        raise ValueError("Integral Trend needs distinct calibration images for leave-one-out scoring.")
+    endpoint, integral = [], []
+    for i, sample in enumerate(samples):
+        train = samples[:i] + samples[i + 1 :]
+        held_out = weighted_sample(sample, integral_trend(train, steps))
+        endpoint.append(skip_mae(replay(sample, (1.0,), data["min_mass"], trend(train))))
+        integral.append(skip_mae(replay(held_out, (1.0,), data["min_mass"])))
+    print(
+        f"Hybrid LOIO skip MAE (fixed SEA trajectories, alpha=1): endpoint={mean(endpoint):.6f} "
+        f"integral={mean(integral):.6f}, wins={sum(a < b for a, b in zip(integral, endpoint))}/{len(samples)}"
+    )
+    weights = integral_trend(samples, steps)
+    return dict(data, ema=1.0, samples=[weighted_sample(s, weights) for s in samples]), weights
 
 
 def cutoff(values, count):
