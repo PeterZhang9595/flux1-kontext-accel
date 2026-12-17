@@ -225,6 +225,7 @@ def main():
     parser.add_argument("--num-samples", type=int, default=5)
     parser.add_argument("--data-dir", type=Path, default=Path("benchmarks/data/kontext_bench"))
     parser.add_argument("--trajectory", choices=["teacher", "cache"], default="teacher")
+    parser.add_argument("--offload-mode", choices=["none", "preencode_offload_text"])
     parser.add_argument("--threshold", type=float, help="SeaCache threshold, defaults to slh.yaml")
     parser.add_argument("--ema", type=float, default=0.5, help="Weight of the newest observed gain")
     parser.add_argument("--min-mass", type=float, default=0.05, help="Minimum mean soft weight per region")
@@ -257,6 +258,8 @@ def main():
         return
 
     cfg = load_config("configs/methods/slh.yaml", {"method.params.variant": "seacache"})
+    if args.offload_mode is not None:
+        cfg["model"]["offload_mode"] = args.offload_mode
     params = cfg["method"]["params"]
     if args.threshold is not None:
         params["threshold"] = args.threshold

@@ -229,7 +229,7 @@ def gain_plans(data, report, target=15, prefix=1, blend_beta=None):
         yield (f"{name}_p{prefix}" if prefix > 1 else name), target, params, approx
 
 
-def run(mode, params, baseline, reference, target=None):
+def run(mode, params, baseline, reference, target=None, *, offload_mode=None, stdout=None):
     tag = f"sea_{mode}_v1" if target is None else f"sea_{mode}_nfe{target}"
     if mode in ("blend", "blend_trend", "blend_integral"):
         beta = params.get("sea_beta", float(params["sea_mode"] == "hybrid"))
@@ -241,6 +241,8 @@ def run(mode, params, baseline, reference, target=None):
             tag += "_eta" + str(params["sea_budget_eta"]).replace(".", "p")
     if mode in ("hybrid_integral", "blend_integral") and params.get("sea_prefix", 1) > 1:
         tag += f"_p{params['sea_prefix']}"
+    if offload_mode is not None:
+        tag += f"_{offload_mode}"
     pattern = f"*__slh__{tag}__kontext_bench__smoketest"
     root = Path("experiments")
     before = set(root.glob(pattern))
@@ -254,9 +256,11 @@ def run(mode, params, baseline, reference, target=None):
         "--tag",
         tag,
     ]
+    if offload_mode is not None:
+        cmd.extend(["--set", f"model.offload_mode={offload_mode}"])
     for key, value in params.items():
         cmd.extend(["--set", f"method.params.{key}={value}"])
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, stdout=stdout)
     (folder,) = set(root.glob(pattern)) - before
     subprocess.run(
         [
@@ -268,6 +272,7 @@ def run(mode, params, baseline, reference, target=None):
             str(baseline),
         ],
         check=True,
+        stdout=stdout,
     )
 
     return read_result(
