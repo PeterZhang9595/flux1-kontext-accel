@@ -104,14 +104,19 @@ class BlendedRisk(Risk):
         self.hybrid_scale = hybrid_scale
         self.cap = cap
 
-    def score(self, distance, mass):
+    def components(self, distance, mass, trend_scale=1.0):
+        """Normalize each branch separately. Only Hybrid follows the gain trend."""
         raw = distance["full"] / self.raw_scale
+        prediction = super().score(distance, mass)
+        hybrid = None if prediction is None else prediction * trend_scale / self.hybrid_scale
+        return raw, hybrid
+
+    def score(self, distance, mass, trend_scale=1.0):
+        raw, hybrid = self.components(distance, mass, trend_scale)
         if self.beta == 0:
             return raw
-        prediction = super().score(distance, mass)
-        if prediction is None:
+        if hybrid is None:
             return None  # Until the first observed gain, keep the logged SEA cold start.
-        hybrid = prediction / self.hybrid_scale
         blended = (1 - self.beta) * raw + self.beta * hybrid
         if self.cap is None:
             return blended
@@ -205,7 +210,7 @@ class SeaController:
         if self.trend is not None:
             self.trend = tuple(map(float, self.trend))
             if (
-                mode != "hybrid"
+                mode not in ("hybrid", "blend")
                 or len(self.trend) != len(ctx.timesteps) + 1
                 or not all(math.isfinite(g) and g > 0 for g in self.trend)
             ):
@@ -251,7 +256,10 @@ class SeaController:
             self.pending = None
         for key, change in zip(REGIONS, values[:n]):
             self.distance[key] = self.distance.get(key, 0.0) + change
-        score = self.risk.score(trend_distance(self.distance, self.trend, step), self.mass)
+        if isinstance(self.risk, BlendedRisk) and self.trend is not None:
+            score = self.risk.score(self.distance, self.mass, self.trend[step])
+        else:
+            score = self.risk.score(trend_distance(self.distance, self.trend, step), self.mass)
         if score is None:
             refresh = not math.isfinite(self.distance["full"]) or self.distance["full"] >= self.raw_threshold
         else:

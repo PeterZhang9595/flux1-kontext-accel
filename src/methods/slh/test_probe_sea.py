@@ -5,7 +5,7 @@ import unittest
 from .compare_sea import replay
 from .probe_blend import side_of, trigger_label
 from .probe_sea import forecast, spearman, summarize
-from .run_sea import _clock, estimate, increments, plan
+from .run_sea import _clock, estimate, gain_plans, increments, plan
 from .sea_risk import BlendedRisk, BudgetFeedback, Risk
 
 
@@ -86,12 +86,12 @@ class TestSeaRisk(unittest.TestCase):
         rows = [observation(i, i, True) for i in range(2, 6)]
         rows.extend([observation(6, 99), observation(7, 99, True, terminal=True)])
         del rows[4]["error"]
-        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(2.5, 1.0)]))
+        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(0.0, 2.5, 1.0)]))
         # If the trace skipped step 5, use the step 4 gain and only the new distance at 6.
         rows[3]["refresh"] = False
         del rows[3]["error"]
         rows[4]["distance"]["full"] = 1.0
-        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(2.0, 1.0)]))
+        self.assertEqual(_clock(rows, Risk("global", ema=1.0), prefix=5), (6, [(0.0, 2.0, 1.0)]))
 
     def test_trend_can_fall_within_a_reuse_interval(self):
         rows = [observation(2, 2, True), observation(3, 99), observation(4, 99)]
@@ -100,10 +100,42 @@ class TestSeaRisk(unittest.TestCase):
         curve = [1, 1, 2, 4, 1]
         forced, changes = _clock(rows, Risk("global", ema=1.0), curve)
         self.assertEqual(forced, 3)
-        self.assertEqual(changes, [(0.5, 4), (0.5, 1)])
+        self.assertEqual(changes, [(0, 0.5, 4), (0, 0.5, 1)])
         threshold, nfe = estimate([dict(rows=rows)], "global", 1.0, 0.5, 0.05, 4, trend=curve)
         self.assertEqual(nfe, 4)
         self.assertTrue(0.5 < threshold <= 2)
+
+    def test_blend_trend_scales_only_hybrid_and_reweights_the_whole_interval(self):
+        rows = [observation(i, 2, i == 2, mass=0.99) for i in (2, 3, 4)]
+        rows[-1]["distance"]["full"] = 1.0
+        curve = [1, 1, 2, 4, 1]
+        risk = BlendedRisk(1, 0.5, 0.05, 0.5, 1, 1)
+        forced, changes = _clock(rows, risk, curve)
+        self.assertEqual(forced, 3)
+        self.assertEqual(changes, [(0.25, 0.25, 4), (0.25, 0.25, 1)])
+        self.assertEqual(risk.score(rows[1]["distance"], 0.99, curve[3]), 1.25)
+        self.assertEqual(risk.score(rows[2]["distance"], 0.99, curve[4]), 1.0)
+        cutoff, nfe = estimate(
+            [dict(rows=rows)], "blend", 1.0, 0.5, 0.05, 4, trend=curve, blend=(0.5, 1, 1)
+        )
+        self.assertEqual(nfe, 4)
+        self.assertAlmostEqual(cutoff, 0.875)
+
+    def test_blend_trend_plans_only_one_run(self):
+        rows = [observation(i, 2, True, terminal=i == 6) for i in range(2, 7)]
+        data = dict(
+            steps=6, samples=[dict(sample_id="a", rows=rows)], threshold=0.45,
+            power_exp=2.0, ema=0.5, min_mass=0.05,
+        )
+        fit = dict(folds={"a": {}}, refit_rates=[1.0])
+        report = dict(results={"fixed": fit, "trend+fixed": fit}, refit_trend={i: 1 for i in range(2, 6)})
+        (run,) = gain_plans(data, report, target=4, blend_beta=0.5)
+        name, target, params, nfe = run
+        self.assertEqual((name, target, nfe), ("blend_trend", 4, 4))
+        self.assertEqual((params["sea_ema"], params["sea_beta"]), (1.0, 0.5))
+        self.assertEqual(params["sea_gain_trend"], [1.0] * 7)
+        self.assertNotIn("sea_cap_gamma", params)
+        self.assertNotIn("sea_budget_eta", params)
 
     def test_budget_uses_previous_counts_and_an_independent_virtual_clock(self):
         feedback = BudgetFeedback(0.1, 1.0)

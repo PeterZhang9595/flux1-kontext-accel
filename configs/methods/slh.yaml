@@ -41,7 +41,7 @@ method:
     sea_raw_scale: null
     sea_hybrid_scale: null
     sea_ema: 0.5
-    sea_gain_trend: null  # Hybrid only, g(t) indexed by one-based step, slot 0 unused
+    sea_gain_trend: null  # Hybrid branch in hybrid or blend, g(t) indexed by one-based step
     sea_loss_ema: 0.5
     sea_min_mass: 0.05
     # Blend only. If set (>=1), refresh when normalized SEA or Hybrid score reaches it.

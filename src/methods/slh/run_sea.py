@@ -18,14 +18,22 @@ def _clock(rows, risk, trend=None, prefix=1):
     """Freeze masks and gain updates on logged anchors. Never read a skip error."""
     forced = 2  # first and terminal
     changes = []
-    previous = 0.0
+    previous = previous_raw = 0.0
     for row in rows:
         if row["terminal"]:
             break
         d, mass = row["distance"], row["edit_mass"]
         # Raw SEA can change its threshold from step 2. Calibrated modes
         # keep the logged cold start until their first measured gain.
-        score = d["full"] if risk is None else risk.score(d, mass)
+        raw = 0.0
+        if trend is not None and isinstance(risk, BlendedRisk):
+            # The unscaled SEA contribution must survive changes in g(t).
+            raw, score = risk.components(d, mass)
+            raw *= 1 - risk.beta
+            if score is not None:
+                score *= risk.beta
+        else:
+            score = d["full"] if risk is None else risk.score(d, mass)
         if row["step"] <= prefix:
             # Spend this forward unconditionally. Keep learning on logged anchors
             # and subtract any pre-prefix distance if the probe skipped this step.
@@ -35,23 +43,25 @@ def _clock(rows, risk, trend=None, prefix=1):
             forced += int(row["refresh"])
         else:
             change = score - previous
-            if not math.isfinite(change) or change < -1e-8:
+            raw_change = raw - previous_raw
+            if any(not math.isfinite(v) or v < -1e-8 for v in (change, raw_change)):
                 raise ValueError("Invalid cumulative risk in probe.")
             # Only the underlying distance is additive. The current trend can
             # decrease, so apply it to the entire running sum at decision time.
             scale = trend[row["step"]] if trend is not None else 1.0
-            changes.append((max(0.0, change), scale))
+            changes.append((max(0.0, raw_change), max(0.0, change), scale))
             previous = score
+        previous_raw = raw
         if row["refresh"]:
             if risk is not None:
                 risk.observe(trend_distance(d, trend, row["step"]), row["error"], mass)
-            previous = 0.0
+            previous = previous_raw = 0.0
     return forced, changes
 
 
 def increments(rows, risk):
     forced, changes = _clock(rows, risk)
-    return forced, [delta for delta, _ in changes]
+    return forced, [raw + delta for raw, delta, _ in changes]
 
 
 def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=None, trend=None, prefix=1):
@@ -71,16 +81,19 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
         total = 0
         for forced, changes in traces:
             total += forced
-            acc = 0.0
-            for change, scale in changes:
+            raw_acc = acc = 0.0
+            for raw_change, change, scale in changes:
+                raw_acc += raw_change
                 acc += change
-                if acc * scale >= threshold:
+                if raw_acc + acc * scale >= threshold:
                     total += 1
-                    acc = 0.0
+                    raw_acc = acc = 0.0
         return total
 
     low, high = 0.0, 1.0 + max(
-        sum(delta for delta, _ in v) * max((scale for _, scale in v), default=1.0) for _, v in traces
+        sum(raw for raw, _, _ in v)
+        + sum(delta for _, delta, _ in v) * max((scale for _, _, scale in v), default=1.0)
+        for _, v in traces
     )
     if not count(high) < target <= count(0):
         raise ValueError(f"Requested proxy NFE out of range for {mode}.")
@@ -103,8 +116,10 @@ def estimate(samples, mode, ema, loss_ema, min_mass, target_nfe=None, *, blend=N
     return threshold, closest / len(samples)
 
 
-def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0):
+def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0, *, trend=None):
     samples = data["samples"]
+    if trend is not None and (mode != "blend" or not 0 < beta < 1 or cap is not None or budget_eta):
+        raise ValueError("Trend Blend requires 0 < beta < 1 without cap or budget feedback.")
     if budget_eta and (not 0 < budget_eta < 0.5 or mode != "blend" or not 0 < beta < 1 or cap is not None):
         raise ValueError("Budget feedback requires uncapped Blend, 0 < beta < 1 and 0 < eta < 0.5.")
     if cap is not None and (not math.isfinite(cap) or cap < 1):
@@ -122,9 +137,11 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     blend = None
     if mode == "blend":
         raw_scale, _ = estimate(samples, "raw", *settings)
-        hybrid_scale, _ = estimate(samples, "hybrid", *settings)
+        hybrid_scale, _ = estimate(samples, "hybrid", *settings, trend=trend)
         blend = (beta, raw_scale, hybrid_scale)
-    threshold, approx = estimate(samples, mode, *settings, blend=blend)
+    threshold, approx = estimate(samples, mode, *settings, blend=blend, trend=trend)
+    if trend is not None:
+        params.update(sea_gain_trend=trend, budget_steps=target)
     if blend is not None:
         # Matching each clock separately does not guarantee a matching blended count.
         # Absorb the joint cutoff into both scales, preserving their relative weight.
@@ -155,8 +172,8 @@ def plan(data, mode, target=None, offset=0.0, beta=0.5, cap=None, budget_eta=0.0
     return params, approx
 
 
-def gain_plans(data, report, target=15, prefix=1):
-    """Three-way ablation on the same calibration data, with no Blend, cap or feedback."""
+def gain_plans(data, report, target=15, prefix=1, blend_beta=None):
+    """Run either the gain ablation or a single SEA + Hybrid Trend mixture."""
     ids = {s["sample_id"] for s in data["samples"]}
     results = report["results"]
     for key in ("fixed", "trend+fixed"):
@@ -167,6 +184,12 @@ def gain_plans(data, report, target=15, prefix=1):
     if set(curve) != set(range(2, steps)) or not all(math.isfinite(g) and g > 0 for g in curve.values()):
         raise ValueError("Expected a positive trend for every non-forced step.")
     trend = [curve.get(t, 1.0) for t in range(steps + 1)]
+    if blend_beta is not None:
+        if prefix != 1:
+            raise ValueError("Trend Blend uses no forced prefix.")
+        params, approx = plan(dict(data, ema=1.0), "blend", target, beta=blend_beta, trend=trend)
+        yield "blend_trend", target, params, approx
+        return
     raw, raw_nfe = plan(data, "raw")
     yield "raw_gain", None, raw, raw_nfe
     for name, profile in (("hybrid_fixed", None), ("hybrid_trend", trend)):
@@ -190,7 +213,7 @@ def gain_plans(data, report, target=15, prefix=1):
 
 def run(mode, params, baseline, reference, target=None):
     tag = f"sea_{mode}_v1" if target is None else f"sea_{mode}_nfe{target}"
-    if mode == "blend":
+    if mode in ("blend", "blend_trend"):
         beta = params.get("sea_beta", float(params["sea_mode"] == "hybrid"))
         tag += "_b" + str(beta).replace(".", "p")
         cap = params.get("sea_cap_gamma")
@@ -359,6 +382,10 @@ def main():
     p.add_argument(
         "--gain-prefix", type=int, default=1, help="Force the first P Hybrid refreshes within the 15 NFE target."
     )
+    p.add_argument(
+        "--blend-trend", action="store_true",
+        help="With --gain-cv, run only raw SEA mixed with Hybrid Trend at target 15 using --beta.",
+    )
     p.add_argument("--modes", choices=MODES, nargs="+", default=DEFAULT_MODES)
     p.add_argument(
         "--beta", type=float, default=0.5, help="Hybrid weight in blend, from 0 (raw) to 1 (Hybrid)."
@@ -393,6 +420,8 @@ def main():
     p.add_argument("--baseline-dir", type=Path, default=BASE)
     p.add_argument("--run", action="store_true", help="Also launch inference and evaluation.")
     args = p.parse_args()
+    if args.blend_trend and (not args.gain_cv or args.gain_prefix != 1 or not 0 < args.beta < 1):
+        p.error("--blend-trend requires --gain-cv, no prefix and 0 < beta < 1.")
     if not 1 <= args.gain_prefix <= 13 or (args.gain_prefix != 1 and not args.gain_cv):
         p.error("--gain-prefix requires --gain-cv and a length from 1 to 13.")
     if args.gain_cv and (
@@ -403,7 +432,7 @@ def main():
         or args.budget_eta
         or args.compare_blend
     ):
-        p.error("--gain-cv defines its own three methods and budgets.")
+        p.error("--gain-cv defines its own methods and budgets.")
     if args.budget_eta and (
         not 0 < args.budget_eta < 0.5
         or set(args.modes) != {"blend"}
@@ -474,10 +503,17 @@ def main():
             p.error("The gain report was produced from a different probe.")
         if any(control["offload"] != offload for control in comparisons):
             p.error("Reused raw controls must also use preencode_offload_text.")
-        for mode, target, params, approx in gain_plans(data, report, prefix=args.gain_prefix):
+        blend_beta = args.beta if args.blend_trend else None
+        for mode, target, params, approx in gain_plans(data, report, prefix=args.gain_prefix, blend_beta=blend_beta):
             if mode == "raw_gain" and args.compare_raw:
                 continue
             plans[target, mode] = params
+            if args.blend_trend:
+                print(
+                    f"SEA weight={1 - args.beta:g}, Hybrid Trend weight={args.beta:g}, "
+                    f"alpha={params['sea_ema']}, raw scale={params['sea_raw_scale']:.6g}, "
+                    f"hybrid scale={params['sea_hybrid_scale']:.6g}", flush=True,
+                )
             print(
                 f"{mode}: proxy NFE={approx:.2f}, threshold={params.get('sea_risk_threshold', params['threshold'])}",
                 flush=True,
@@ -511,6 +547,8 @@ def main():
     for r in results:
         for raw in comparisons:
             compare_raw(raw, r)
+    if args.blend_trend:
+        return
     if args.gain_cv:
         fixed, trend = results[-2:]
         if not comparisons:

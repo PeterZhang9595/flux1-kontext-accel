@@ -8,7 +8,6 @@ from datetime import datetime
 from pathlib import Path
 
 from .adapter import Adapter
-from .sea_risk import Risk
 
 
 class TraceBlend(Adapter):
@@ -30,10 +29,9 @@ class TraceBlend(Adapter):
         # distance, mass and gains still describe the decision just taken.
         c = self.controller
         risk = c.risk
-        score = risk.score(c.distance, c.mass)
-        prediction = Risk.score(risk, c.distance, c.mass)
-        a = c.distance["full"] / risk.raw_scale
-        b = None if prediction is None else prediction / risk.hybrid_scale
+        scale = c.trend[step] if c.trend is not None else 1.0
+        score = risk.score(c.distance, c.mass, scale)
+        a, b = risk.components(c.distance, c.mass, scale)
         cold = score is None
         feedback = c.budget_feedback
         if feedback is not None:
