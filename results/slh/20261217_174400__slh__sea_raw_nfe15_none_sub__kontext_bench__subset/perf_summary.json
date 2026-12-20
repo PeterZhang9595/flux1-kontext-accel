@@ -1,0 +1,155 @@
+{
+  "exp_id": "20261217_174400__slh__sea_raw_nfe15_none_sub__kontext_bench__subset",
+  "experiment_name": "slh_idea4",
+  "dataset": "kontext_bench",
+  "split": "subset",
+  "num_samples": 100,
+  "warmup_runs": 3,
+  "timing_flags": {
+    "stage_level_timing": true,
+    "denoise_breakdown_timing": true,
+    "step_level_timing": true
+  },
+  "stages_ms": {
+    "total_ms": {
+      "mean": 18536.341,
+      "median": 18590.001,
+      "p95": 18898.511
+    },
+    "encode_prompt_ms": {
+      "mean": 62.226,
+      "median": 61.806,
+      "p95": 65.65
+    },
+    "prepare_latents_ms": {
+      "mean": 146.651,
+      "median": 118.019,
+      "p95": 271.36
+    },
+    "denoise_ms": {
+      "mean": 18174.383,
+      "median": 18237.816,
+      "p95": 18446.802
+    },
+    "vae_decode_ms": {
+      "mean": 152.951,
+      "median": 148.0,
+      "p95": 170.603
+    },
+    "ms_per_step": {
+      "mean": 363.488,
+      "median": 364.756,
+      "p95": 368.936
+    }
+  },
+  "denoise_breakdown_mean_ms": {
+    "denoise_setup_ms": {
+      "mean": 0.455,
+      "ratio_of_denoise": 0.0
+    },
+    "method_seacache_probe_ms": {
+      "mean": 123.283,
+      "ratio_of_denoise": 0.0068
+    },
+    "denoise_dit_cond_ms": {
+      "mean": 18043.354,
+      "ratio_of_denoise": 0.9928
+    },
+    "denoise_scheduler_ms": {
+      "mean": 2.175,
+      "ratio_of_denoise": 0.0001
+    }
+  },
+  "mean_step_timings_ms": [
+    1192.15,
+    1201.054,
+    1206.203,
+    1207.153,
+    3.082,
+    1207.749,
+    3.054,
+    1207.569,
+    3.019,
+    739.189,
+    471.727,
+    3.144,
+    738.585,
+    471.684,
+    3.119,
+    3.074,
+    737.906,
+    473.67,
+    3.145,
+    3.115,
+    14.921,
+    726.837,
+    471.594,
+    3.14,
+    3.075,
+    14.844,
+    15.11,
+    665.148,
+    411.191,
+    110.925,
+    3.057,
+    14.863,
+    15.088,
+    74.167,
+    582.038,
+    362.83,
+    87.466,
+    74.644,
+    39.068,
+    38.185,
+    110.891,
+    689.421,
+    207.317,
+    135.014,
+    26.952,
+    97.844,
+    605.035,
+    340.512,
+    146.505,
+    1206.313
+  ],
+  "peak_vram_gb": {
+    "mean": 33.882,
+    "max": 33.922
+  },
+  "by_category_mean_ms": {
+    "local": {
+      "count": 20,
+      "total_ms": 18468.653,
+      "denoise_ms": 18085.853
+    },
+    "global": {
+      "count": 20,
+      "total_ms": 18503.695,
+      "denoise_ms": 18153.456
+    },
+    "character_ref": {
+      "count": 20,
+      "total_ms": 18585.322,
+      "denoise_ms": 18244.242
+    },
+    "style_ref": {
+      "count": 20,
+      "total_ms": 18580.333,
+      "denoise_ms": 18232.897
+    },
+    "text_editing": {
+      "count": 20,
+      "total_ms": 18543.704,
+      "denoise_ms": 18155.466
+    }
+  },
+  "method_metrics_mean": {
+    "fallback_steps": 0.0,
+    "prefix_used": 1.0,
+    "refresh_ratio": 0.2998,
+    "skipped_steps": 35.01,
+    "smoothed_intervals": 0.0,
+    "smoothed_steps": 0.0,
+    "threshold": 0.4792
+  }
+}

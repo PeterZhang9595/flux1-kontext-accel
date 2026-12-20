@@ -1,0 +1,121 @@
+experiment_name: slh_idea4
+method:
+  name: slh
+  params:
+    variant: seacache
+    budget_steps: 16
+    dense_prefix: 7
+    idea4_profile: src/methods/slh/profiles/kontext_idea4.json
+    stale_lambda: 1.0
+    fixed_anchors:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 11
+    - 16
+    - 21
+    - 28
+    - 36
+    - 43
+    - 47
+    - 49
+    - 50
+    projection_mode: disabled
+    projection_max_delta: 0.5
+    profile_path: src/methods/slh/profiles/kontext_pvr.json
+    temporal_power: 0.5
+    partial_weights:
+      45: 0.5
+      48: 1.0
+    replay_log: null
+    threshold: 0.4792173095047513
+    power_exp: 2.0
+    sea_mode: raw
+    sea_prefix: 1
+    sea_risk_threshold: null
+    sea_beta: 0.5
+    sea_raw_scale: null
+    sea_hybrid_scale: null
+    sea_ema: 0.5
+    sea_gain_trend: null
+    sea_step_weights: null
+    sea_loss_ema: 0.5
+    sea_min_mass: 0.05
+    sea_cap_gamma: null
+    sea_budget_eta: 0.0
+    sea_virtual_threshold: null
+model:
+  pretrained_model_name_or_path: black-forest-labs/FLUX.1-Kontext-dev
+  torch_dtype: bfloat16
+  device: cuda
+  offload_mode: none
+runtime:
+  hardware_note: NVIDIA GeForce RTX 4090 48G · Ubuntu 22.04
+  seed: 42
+  generator_device: cpu
+  deterministic_per_sample: true
+pipeline:
+  num_inference_steps: 50
+  guidance_scale: 2.5
+  true_cfg_scale: 1.0
+  negative_prompt: null
+  max_sequence_length: 512
+  resolution_mode: match_input_bucket
+  max_area: 1048576
+  auto_resize: true
+  output_type: pil
+scheduler:
+  type: FlowMatchEulerDiscreteScheduler
+  use_dynamic_shifting: true
+  time_shift_type: exponential
+  base_shift: 0.5
+  max_shift: 1.15
+  base_image_seq_len: 256
+  max_image_seq_len: 4096
+  shift: 1.0
+  shift_terminal: null
+  use_karras_sigmas: false
+  use_exponential_sigmas: false
+  use_beta_sigmas: false
+  stochastic_sampling: false
+  custom_sigmas: null
+attention:
+  backend: native
+  processor: default
+  fuse_qkv_projections: false
+  disable_attn_checks: false
+transformer:
+  num_layers: 19
+  num_single_layers: 38
+  quantization: none
+  compile:
+    enabled: false
+    mode: default
+    dynamic: false
+    fullgraph: false
+cache:
+  enabled: false
+  type: none
+  params: {}
+vae:
+  use_slicing: false
+  use_tiling: false
+benchmark:
+  dataset: kontext_bench
+  data_root: benchmarks/data
+  output_dir: outputs
+  experiments_dir: experiments
+  warmup_runs: 3
+  stage_level_timing: true
+  denoise_breakdown_timing: true
+  step_level_timing: true
+  measure_peak_vram: true
+  source_image_mem_cache: true
+  io_workers: 4
+  async_image_save: true
+  save_pie_512_copy: true
+  split: subset

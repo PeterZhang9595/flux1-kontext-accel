@@ -1,0 +1,32 @@
+{
+  "exp_id": "20261217_145546__slh__sea_raw_v1_none_sub__kontext_bench__subset",
+  "experiment_name": "slh_idea4",
+  "method": "slh",
+  "tag": "sea_raw_v1_none_sub",
+  "dataset": "kontext_bench",
+  "split": "subset",
+  "manifest_path": "benchmarks/data/kontext_bench/manifest_subset.jsonl",
+  "config_source": "/root/flux1-kontext-accel/experiments/20261217_143734__slh__sea_raw_v1_none__kontext_bench__smoketest/config_resolved.yaml",
+  "cli_overrides": [
+    "benchmark.denoise_breakdown_timing=true",
+    "benchmark.step_level_timing=true"
+  ],
+  "timing_flags": {
+    "stage_level_timing": true,
+    "denoise_breakdown_timing": true,
+    "step_level_timing": true
+  },
+  "warmup_runs": 3,
+  "git_commit": "4989c5c",
+  "hardware": {
+    "device": "cuda",
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "vram_gb": 39.49,
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "started_at": "2026-12-17T14:55:46",
+  "finished_at": "2026-12-17T15:28:40",
+  "baseline_exp_id": "20261207_071638__baseline__50steps__kontext_bench__subset",
+  "num_samples": 100
+}
