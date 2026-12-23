@@ -1,0 +1,32 @@
+{
+  "exp_id": "20261223_111222__slh__sea_spatial_p5__kontext_bench__smoketest",
+  "experiment_name": "slh_idea4",
+  "method": "slh",
+  "tag": "sea_spatial_p5",
+  "dataset": "kontext_bench",
+  "split": "smoketest",
+  "manifest_path": "benchmarks/data/kontext_bench/manifest_smoketest.jsonl",
+  "config_source": "outputs/sea_spatial_20261223_105755_010283.yaml",
+  "cli_overrides": [
+    "benchmark.denoise_breakdown_timing=true",
+    "benchmark.step_level_timing=true"
+  ],
+  "timing_flags": {
+    "stage_level_timing": true,
+    "denoise_breakdown_timing": true,
+    "step_level_timing": true
+  },
+  "warmup_runs": 3,
+  "git_commit": "3b3998e",
+  "hardware": {
+    "device": "cuda",
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "vram_gb": 39.49,
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "started_at": "2026-12-23T11:12:22",
+  "finished_at": "2026-12-23T11:15:14",
+  "baseline_exp_id": "20261207_011912__baseline__50steps__kontext_bench__smoketest",
+  "num_samples": 10
+}

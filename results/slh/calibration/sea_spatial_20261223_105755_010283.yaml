@@ -1,0 +1,175 @@
+experiment_name: slh_idea4
+method:
+  name: slh
+  params:
+    variant: seacache
+    budget_steps: 15
+    dense_prefix: 7
+    idea4_profile: src/methods/slh/profiles/kontext_idea4.json
+    stale_lambda: 1.0
+    fixed_anchors:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 11
+    - 16
+    - 21
+    - 28
+    - 36
+    - 43
+    - 47
+    - 49
+    - 50
+    projection_mode: disabled
+    projection_max_delta: 0.5
+    profile_path: src/methods/slh/profiles/kontext_pvr.json
+    temporal_power: 0.5
+    partial_weights:
+      45: 0.5
+      48: 1.0
+    replay_log: null
+    threshold: 0.45
+    power_exp: 2.0
+    sea_mode: blend
+    sea_prefix: 5
+    sea_risk_threshold: 1.0
+    sea_beta: 0.5
+    sea_raw_scale: 0.4960496942433669
+    sea_hybrid_scale: 0.12450159702494693
+    sea_ema: 1.0
+    sea_gain_trend: null
+    sea_step_weights:
+    - 1.0
+    - 1.0
+    - 2.688624520019957
+    - 1.7671088231314376
+    - 1.205321767092252
+    - 0.8936916332334248
+    - 0.7309864163464685
+    - 0.6804927356800459
+    - 0.6789584210301541
+    - 0.6407184420312415
+    - 0.5870916409989686
+    - 0.566359522611646
+    - 0.5906006372162868
+    - 0.6300667926920385
+    - 0.6435115928077152
+    - 0.671848506200921
+    - 0.7060037073116732
+    - 0.706393629449081
+    - 0.74715578457685
+    - 0.8272731305271877
+    - 0.8922612077057746
+    - 0.8549365552225113
+    - 0.8311726879512364
+    - 0.8667196420116859
+    - 0.9405935703792987
+    - 0.9909502006500569
+    - 0.9331820017525899
+    - 0.8644583434004834
+    - 0.8418297486124601
+    - 0.8899561647140464
+    - 1.0045414891802642
+    - 1.153159246396293
+    - 1.2697213897504414
+    - 1.2793855900608084
+    - 1.2485485199755166
+    - 1.2319702750987986
+    - 1.2659446175635056
+    - 1.3747366524458549
+    - 1.5420497380270506
+    - 1.7118592830679853
+    - 1.8727518906710956
+    - 1.9549028226893195
+    - 2.0353689731223694
+    - 2.226973274663543
+    - 2.629602391597381
+    - 3.059337344340176
+    - 3.5166392858766398
+    - 4.088975086918585
+    - 4.857257942237718
+    - 5.956247237387672
+    - 1.0
+    sea_loss_ema: 0.5
+    sea_min_mass: 0.05
+    sea_cap_gamma: null
+    sea_budget_eta: 0.0
+    sea_virtual_threshold: null
+    sea_spatial_bounds:
+    - 0.05202625589445233
+    - 0.3725291907787323
+model:
+  pretrained_model_name_or_path: black-forest-labs/FLUX.1-Kontext-dev
+  torch_dtype: bfloat16
+  device: cuda
+  offload_mode: none
+runtime:
+  hardware_note: "NVIDIA GeForce RTX 4090 48G \xB7 Ubuntu 22.04"
+  seed: 42
+  generator_device: cpu
+  deterministic_per_sample: true
+pipeline:
+  num_inference_steps: 50
+  guidance_scale: 2.5
+  true_cfg_scale: 1.0
+  negative_prompt: null
+  max_sequence_length: 512
+  resolution_mode: match_input_bucket
+  max_area: 1048576
+  auto_resize: true
+  output_type: pil
+scheduler:
+  type: FlowMatchEulerDiscreteScheduler
+  use_dynamic_shifting: true
+  time_shift_type: exponential
+  base_shift: 0.5
+  max_shift: 1.15
+  base_image_seq_len: 256
+  max_image_seq_len: 4096
+  shift: 1.0
+  shift_terminal: null
+  use_karras_sigmas: false
+  use_exponential_sigmas: false
+  use_beta_sigmas: false
+  stochastic_sampling: false
+  custom_sigmas: null
+attention:
+  backend: native
+  processor: default
+  fuse_qkv_projections: false
+  disable_attn_checks: false
+transformer:
+  num_layers: 19
+  num_single_layers: 38
+  quantization: none
+  compile:
+    enabled: false
+    mode: default
+    dynamic: false
+    fullgraph: false
+cache:
+  enabled: false
+  type: none
+  params: {}
+vae:
+  use_slicing: false
+  use_tiling: false
+benchmark:
+  dataset: kontext_bench
+  data_root: benchmarks/data
+  output_dir: outputs
+  experiments_dir: experiments
+  warmup_runs: 3
+  stage_level_timing: true
+  denoise_breakdown_timing: true
+  step_level_timing: true
+  measure_peak_vram: true
+  source_image_mem_cache: true
+  io_workers: 4
+  async_image_save: true
+  save_pie_512_copy: true
+  split: subset

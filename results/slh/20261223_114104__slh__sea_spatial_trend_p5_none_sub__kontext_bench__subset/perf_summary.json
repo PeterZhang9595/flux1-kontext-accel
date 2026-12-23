@@ -1,0 +1,167 @@
+{
+  "exp_id": "20261223_114104__slh__sea_spatial_trend_p5_none_sub__kontext_bench__subset",
+  "experiment_name": "slh_idea4",
+  "dataset": "kontext_bench",
+  "split": "subset",
+  "num_samples": 100,
+  "warmup_runs": 3,
+  "timing_flags": {
+    "stage_level_timing": true,
+    "denoise_breakdown_timing": true,
+    "step_level_timing": true
+  },
+  "stages_ms": {
+    "total_ms": {
+      "mean": 17060.368,
+      "median": 17768.306,
+      "p95": 19162.264
+    },
+    "encode_prompt_ms": {
+      "mean": 59.455,
+      "median": 59.34,
+      "p95": 60.858
+    },
+    "prepare_latents_ms": {
+      "mean": 139.19,
+      "median": 113.315,
+      "p95": 272.527
+    },
+    "denoise_ms": {
+      "mean": 16726.799,
+      "median": 17481.679,
+      "p95": 18840.705
+    },
+    "vae_decode_ms": {
+      "mean": 134.799,
+      "median": 134.422,
+      "p95": 138.836
+    },
+    "ms_per_step": {
+      "mean": 334.536,
+      "median": 349.634,
+      "p95": 376.814
+    }
+  },
+  "denoise_breakdown_mean_ms": {
+    "denoise_setup_ms": {
+      "mean": 0.418,
+      "ratio_of_denoise": 0.0
+    },
+    "method_seacache_probe_ms": {
+      "mean": 122.615,
+      "ratio_of_denoise": 0.0073
+    },
+    "denoise_dit_cond_ms": {
+      "mean": 16587.926,
+      "ratio_of_denoise": 0.9917
+    },
+    "method_seacache_calibrate_ms": {
+      "mean": 8.396,
+      "ratio_of_denoise": 0.0005
+    },
+    "denoise_scheduler_ms": {
+      "mean": 2.215,
+      "ratio_of_denoise": 0.0001
+    }
+  },
+  "mean_step_timings_ms": [
+    1095.719,
+    1099.712,
+    1099.56,
+    1100.019,
+    1099.575,
+    35.781,
+    858.259,
+    243.951,
+    386.214,
+    464.15,
+    57.605,
+    549.995,
+    79.756,
+    331.414,
+    353.701,
+    134.12,
+    122.982,
+    211.501,
+    495.03,
+    46.841,
+    123.041,
+    156.239,
+    35.968,
+    341.56,
+    90.364,
+    244.595,
+    90.273,
+    101.05,
+    79.66,
+    276.498,
+    101.475,
+    79.874,
+    112.347,
+    134.582,
+    177.69,
+    156.117,
+    276.245,
+    100.974,
+    112.85,
+    134.09,
+    210.563,
+    243.676,
+    199.899,
+    308.977,
+    320.283,
+    166.835,
+    397.293,
+    484.56,
+    507.181,
+    1095.112
+  ],
+  "peak_vram_gb": {
+    "mean": 33.883,
+    "max": 33.924
+  },
+  "by_category_mean_ms": {
+    "local": {
+      "count": 20,
+      "total_ms": 16265.113,
+      "denoise_ms": 15913.43
+    },
+    "global": {
+      "count": 20,
+      "total_ms": 17400.056,
+      "denoise_ms": 17079.029
+    },
+    "character_ref": {
+      "count": 20,
+      "total_ms": 17819.382,
+      "denoise_ms": 17501.494
+    },
+    "style_ref": {
+      "count": 20,
+      "total_ms": 17674.604,
+      "denoise_ms": 17352.384
+    },
+    "text_editing": {
+      "count": 20,
+      "total_ms": 16142.684,
+      "denoise_ms": 15787.658
+    }
+  },
+  "method_metrics_mean": {
+    "fallback_steps": 0.0,
+    "prefix_used": 5.0,
+    "refresh_ratio": 0.3028,
+    "sea_effective_beta": 0.39,
+    "sea_ema": 1.0,
+    "sea_local_bg_steps": 25.07,
+    "sea_risk_threshold": 1.0,
+    "sea_spatial_confidence": 0.78,
+    "sea_spatial_delta": -0.0098,
+    "sea_spatial_mean": 0.2787,
+    "sea_split_steps": 32.84,
+    "skipped_steps": 34.86,
+    "smoothed_intervals": 0.0,
+    "smoothed_steps": 0.0,
+    "threshold": 0.45
+  }
+}

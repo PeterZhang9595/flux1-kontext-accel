@@ -1,0 +1,62 @@
+{
+  "exp_id": "20261223_111222__slh__sea_spatial_p5__kontext_bench__smoketest",
+  "method": "slh",
+  "dataset": "kontext_bench",
+  "split": "smoketest",
+  "baseline_exp_id": "20261207_011912__baseline__50steps__kontext_bench__smoketest",
+  "num_samples": 10,
+  "eval_models": {
+    "clip": "openai/clip-vit-large-patch14",
+    "dino": "facebook/dinov2-base",
+    "lpips": "lpips-alex"
+  },
+  "overall": {
+    "psnr": 30.54856,
+    "ssim": 0.9419,
+    "lpips": 0.05396,
+    "clip_i": 0.97467,
+    "dino_v2": 0.96573
+  },
+  "by_category": {
+    "local": {
+      "count": 2,
+      "psnr": 34.69644,
+      "ssim": 0.97083,
+      "lpips": 0.00915,
+      "clip_i": 0.99786,
+      "dino_v2": 0.99592
+    },
+    "global": {
+      "count": 2,
+      "psnr": 29.32656,
+      "ssim": 0.94081,
+      "lpips": 0.03599,
+      "clip_i": 0.98982,
+      "dino_v2": 0.99338
+    },
+    "character_ref": {
+      "count": 2,
+      "psnr": 27.87306,
+      "ssim": 0.88844,
+      "lpips": 0.10664,
+      "clip_i": 0.98865,
+      "dino_v2": 0.98162
+    },
+    "style_ref": {
+      "count": 2,
+      "psnr": 23.79387,
+      "ssim": 0.91833,
+      "lpips": 0.11303,
+      "clip_i": 0.89754,
+      "dino_v2": 0.86013
+    },
+    "text_editing": {
+      "count": 2,
+      "psnr": 37.05289,
+      "ssim": 0.99111,
+      "lpips": 0.00497,
+      "clip_i": 0.99946,
+      "dino_v2": 0.99759
+    }
+  }
+}

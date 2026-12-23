@@ -1,0 +1,34 @@
+{
+  "exp_id": "20261223_114104__slh__sea_spatial_trend_p5_none_sub__kontext_bench__subset",
+  "experiment_name": "slh_idea4",
+  "method": "slh",
+  "tag": "sea_spatial_trend_p5_none_sub",
+  "dataset": "kontext_bench",
+  "split": "subset",
+  "manifest_path": "benchmarks/data/kontext_bench/manifest_subset.jsonl",
+  "config_source": "outputs/sea_spatial_20261223_105755_010283.yaml",
+  "cli_overrides": [
+    "method.params.sea_spatial_trend=true",
+    "model.offload_mode=none",
+    "benchmark.denoise_breakdown_timing=true",
+    "benchmark.step_level_timing=true"
+  ],
+  "timing_flags": {
+    "stage_level_timing": true,
+    "denoise_breakdown_timing": true,
+    "step_level_timing": true
+  },
+  "warmup_runs": 3,
+  "git_commit": "1da20ab",
+  "hardware": {
+    "device": "cuda",
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "vram_gb": 39.49,
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2"
+  },
+  "started_at": "2026-12-23T11:41:04",
+  "finished_at": "2026-12-23T12:09:33",
+  "baseline_exp_id": "20261207_071638__baseline__50steps__kontext_bench__subset",
+  "num_samples": 100
+}
