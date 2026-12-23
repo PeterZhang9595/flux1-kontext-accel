@@ -38,6 +38,9 @@ method:
     sea_risk_threshold: null  # relative velocity error, or 1 for normalized blend
     # run_sea fits both scales on the held-out probe for the requested mean NFE.
     sea_beta: 0.5  # Hybrid weight in blend; raw SEA has weight 1 - beta
+    # Optional [low, high] from probe_spatial. Interpolate from raw threshold to
+    # the fitted Blend after the forced prefix. Null preserves the original policy.
+    sea_spatial_bounds: null
     sea_raw_scale: null
     sea_hybrid_scale: null
     sea_ema: 0.5

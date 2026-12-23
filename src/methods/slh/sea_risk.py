@@ -33,6 +33,24 @@ def region_weights(x, velocity, sigma, reference):
     return torch.stack([edit, 1 - edit])
 
 
+def spatial_correspondence(x, velocity, sigma, reference):
+    """Aligned cosine minus its expectation under a uniform token permutation.
+
+    The expected shuffled dot product equals the dot product of the two
+    spatial means. No RNG, pairwise similarity matrix or host transfer.
+    """
+    clean = F.normalize(x.float() - sigma * velocity.float(), dim=-1, eps=1e-6)
+    ref = F.normalize(reference.float(), dim=-1, eps=1e-6)
+    return ((clean - clean.mean(dim=1, keepdim=True)) * ref).sum(dim=-1).mean()
+
+
+def spatial_confidence(score, bounds):
+    low, high = bounds
+    if not math.isfinite(score):
+        return 0.0
+    return min(1.0, max(0.0, (score - low) / (high - low)))
+
+
 def regional_l1(current, reference, weights):
     """Inputs are [tokens, channels], weights [2, tokens]."""
     return distances(current, reference, weights)[1:]
@@ -212,6 +230,27 @@ class SeaController:
             self.risk = Risk(mode, *settings)
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
+        self.spatial_bounds = params.get("sea_spatial_bounds")
+        if self.spatial_bounds is not None:
+            self.prefix = int(params.get("sea_prefix", 1))
+            bounds = self.spatial_bounds
+            if (
+                mode != "blend" or cap is not None or params.get("sea_budget_eta")
+                or self.threshold != 1 or not 0 < self.raw_threshold < math.inf
+                or not 1 <= self.prefix < len(ctx.timesteps) - 1
+            ):
+                raise ValueError(
+                    "Spatial confidence needs uncapped normalized Blend, a positive "
+                    "raw threshold and a post-prefix decision without budget feedback."
+                )
+            if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+                raise ValueError("sea_spatial_bounds must be [low, high].")
+            low, high = map(float, bounds)
+            if not -1 <= low < high <= 1:
+                raise ValueError("Require -1 <= spatial low < high <= 1.")
+            self.spatial_bounds = (low, high)
+            self.spatial_scores = []
+            self.confidence = None
         self.trend = params.get("sea_gain_trend")
         self.step_weights = params.get("sea_step_weights")
         if self.trend is not None and self.step_weights is not None:
@@ -250,9 +289,21 @@ class SeaController:
         if proposal is not None:
             values.append(distances(proposal[0], velocity[0], self.weights))
         if self.reference is not None:
+            if self.spatial_bounds is not None and len(self.spatial_scores) < self.prefix:
+                # Before mass, after any pending error. Consume on the next normal SEA transfer.
+                values.append(spatial_correspondence(x, velocity, sigma, self.reference).reshape(1))
             self.weights = region_weights(x, velocity, sigma, self.reference)
             values.append(self.weights[0].mean().reshape(1))
         self.pending = torch.cat(values) if values else None
+
+    def spatial_metrics(self):
+        score = sum(self.spatial_scores) / self.prefix
+        return dict(
+            sea_spatial_mean=score if math.isfinite(score) else None,
+            sea_spatial_prefix=[s if math.isfinite(s) else None for s in self.spatial_scores],
+            sea_spatial_confidence=self.confidence,
+            sea_effective_beta=self.confidence * self.risk.beta,
+        )
 
     def decide(self, current, previous, step):
         delta = distances(current.flatten(2)[0].T, previous.flatten(2)[0].T, self.weights)
@@ -272,6 +323,12 @@ class SeaController:
                 self.weighted_distance.clear()
             if self.weights is not None:
                 self.mass = values[-1]
+            if self.spatial_bounds is not None and len(self.spatial_scores) < self.prefix:
+                self.spatial_scores.append(values[-2])
+                if len(self.spatial_scores) == self.prefix:
+                    self.confidence = spatial_confidence(
+                        sum(self.spatial_scores) / self.prefix, self.spatial_bounds
+                    )
             self.pending = None
         for key, change in zip(REGIONS, values[:n]):
             self.distance[key] = self.distance.get(key, 0.0) + change
@@ -284,6 +341,12 @@ class SeaController:
             score = self.risk.score(self.weighted_distance, self.mass)
         else:
             score = self.risk.score(trend_distance(self.distance, self.trend, step), self.mass)
+        if self.spatial_bounds is not None and self.confidence is not None and self.confidence < 1:
+            # Weak correspondence uses the standalone SEA threshold, not Blend's
+            # raw_scale. The already executed prefix is common to both endpoints.
+            raw = self.distance["full"] / self.raw_threshold
+            w = self.confidence
+            score = raw if w == 0 or score is None else (1 - w) * raw + w * score
         if score is None:
             refresh = not math.isfinite(self.distance["full"]) or self.distance["full"] >= self.raw_threshold
         else:

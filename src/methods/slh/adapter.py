@@ -44,6 +44,8 @@ class Adapter(BaseAdapter):
             raise ValueError("Invalid SEA threshold.")
         self.sea_mode = p.get("sea_mode", "raw")
         self.sea_prefix = int(p.get("sea_prefix", 1))
+        if p.get("sea_spatial_bounds") is not None and self.sea_mode != "blend":
+            raise ValueError("Spatial confidence requires sea_mode=blend.")
         if self.sea_prefix < 1 or (self.sea_prefix > 1 and self.sea_mode not in ("hybrid", "blend")):
             raise ValueError("A forced SEA prefix requires Hybrid or Blend and a positive length.")
         if self.sea_prefix > 1 and float(p.get("sea_budget_eta", 0.0)):
@@ -296,6 +298,8 @@ class Adapter(BaseAdapter):
         if self.variant == "seacache":
             result.update(sea_mode=self.sea_mode, threshold=self.threshold, prefix_used=self.sea_prefix)
             if self.controller is not None:
+                if self.controller.spatial_bounds is not None:
+                    result.update(self.controller.spatial_metrics())
                 result.update(
                     sea_risk_threshold=self.controller.threshold,
                     sea_ema=self.controller.risk.ema,
