@@ -41,6 +41,9 @@ method:
     # Optional [low, high] from probe_spatial. Interpolate from raw threshold to
     # the fitted Blend after the forced prefix. Null preserves the original policy.
     sea_spatial_bounds: null
+    # Prefix5 only. Use raw SEA after the prefix iff mean C is below the
+    # midpoint of the calibrated bounds and mean(C4,C5) > mean(C2,C3).
+    sea_spatial_trend: false
     sea_raw_scale: null
     sea_hybrid_scale: null
     sea_ema: 0.5

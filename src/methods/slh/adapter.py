@@ -44,6 +44,8 @@ class Adapter(BaseAdapter):
             raise ValueError("Invalid SEA threshold.")
         self.sea_mode = p.get("sea_mode", "raw")
         self.sea_prefix = int(p.get("sea_prefix", 1))
+        if p.get("sea_spatial_trend") and (self.sea_prefix != 5 or p.get("sea_spatial_bounds") is None):
+            raise ValueError("sea_spatial_trend requires sea_prefix=5 and calibrated sea_spatial_bounds.")
         if p.get("sea_spatial_bounds") is not None and self.sea_mode != "blend":
             raise ValueError("Spatial confidence requires sea_mode=blend.")
         if self.sea_prefix < 1 or (self.sea_prefix > 1 and self.sea_mode not in ("hybrid", "blend")):

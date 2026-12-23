@@ -11,7 +11,7 @@ from torch.nn.functional import cosine_similarity
 from .adapter import Adapter
 from .core import ImageGrid
 from .probe_spatial import PrefixProbe, summarize
-from .sea_risk import SeaController, spatial_confidence, spatial_correspondence
+from .sea_risk import SeaController, spatial_confidence, spatial_correspondence, spatial_trend_gate
 
 
 def context():
@@ -32,6 +32,38 @@ def config(bounds):
 
 
 class TestSpatial(unittest.TestCase):
+    def test_trend_requires_weak_and_rising(self):
+        bounds = (0.05, 0.35)
+        for scores, weight in [
+            ([0.1, 0.05, 0.05, 0.10, 0.10], 0.0),
+            ([0.1, 0.10, 0.10, 0.05, 0.05], 1.0),
+            ([0.1] * 5, 1.0),
+            ([0.7, 0.6, 0.6, 0.8, 0.8], 1.0),
+        ]:
+            self.assertEqual(spatial_trend_gate(scores, bounds)[0], weight)
+        self.assertEqual(spatial_trend_gate([float("nan")] * 5, bounds), (0., None))
+
+    def test_trend_routes_first_decision_after_prefix(self):
+        cfg = config([0.05, 0.35])
+        cfg["method"]["params"]["sea_spatial_trend"] = True
+        ctx = context()
+        for slope, route in [(0.02, "raw"), (-0.02, "blend")]:
+            controller = SeaController(ctx, ImageGrid(1, 2), Adapter(cfg).params)
+            prev = torch.ones(1, 1, 1, 2)
+            v = torch.ones_like(ctx.latents)
+            scores = [torch.tensor(0.1 + i * slope) for i in range(5)]
+            with patch("src.methods.slh.sea_risk.spatial_correspondence", side_effect=scores):
+                for i in range(5):
+                    controller.refreshed(v, v, 1., v if i else None)
+                    decision = controller.decide(prev * 1.46, prev, i + 2)
+            self.assertEqual(decision, route == "raw")
+            metrics = controller.spatial_metrics()
+            self.assertEqual(metrics["sea_spatial_route"], route)
+            self.assertAlmostEqual(metrics["sea_spatial_delta"], 2 * slope)
+        cfg["method"]["params"]["sea_prefix"] = 4
+        with self.assertRaises(ValueError):
+            Adapter(cfg)
+
     def test_expected_permutation(self):
         x = torch.tensor([[[1., 1.], [0., 1.], [1., -1.]]])
         v = torch.ones_like(x)

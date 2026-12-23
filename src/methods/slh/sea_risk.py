@@ -51,6 +51,16 @@ def spatial_confidence(score, bounds):
     return min(1.0, max(0.0, (score - low) / (high - low)))
 
 
+def spatial_trend_gate(scores, bounds):
+    """Hard gate using the five dense observations, fixed for the rest of this image."""
+    _, c2, c3, c4, c5 = scores
+    if not all(map(math.isfinite, scores)):
+        return 0.0, None  # Same non-finite fallback as the continuous gate.
+    trend = ((c4 + c5) - (c2 + c3)) / 2
+    weak = sum(scores) / 5 < (bounds[0] + bounds[1]) / 2
+    return (0.0 if weak and trend > 0 else 1.0), trend
+
+
 def regional_l1(current, reference, weights):
     """Inputs are [tokens, channels], weights [2, tokens]."""
     return distances(current, reference, weights)[1:]
@@ -231,6 +241,8 @@ class SeaController:
         self.raw_threshold = float(params.get("threshold", 0.45))
         self.threshold = float(params["sea_risk_threshold"])
         self.spatial_bounds = params.get("sea_spatial_bounds")
+        self.use_spatial_trend = params.get("sea_spatial_trend", False)
+        self.spatial_delta = None
         if self.spatial_bounds is not None:
             self.prefix = int(params.get("sea_prefix", 1))
             bounds = self.spatial_bounds
@@ -298,12 +310,16 @@ class SeaController:
 
     def spatial_metrics(self):
         score = sum(self.spatial_scores) / self.prefix
-        return dict(
+        metrics = dict(
             sea_spatial_mean=score if math.isfinite(score) else None,
             sea_spatial_prefix=[s if math.isfinite(s) else None for s in self.spatial_scores],
             sea_spatial_confidence=self.confidence,
             sea_effective_beta=self.confidence * self.risk.beta,
         )
+        if self.use_spatial_trend:
+            metrics["sea_spatial_delta"] = self.spatial_delta
+            metrics["sea_spatial_route"] = "blend" if self.confidence else "raw"
+        return metrics
 
     def decide(self, current, previous, step):
         delta = distances(current.flatten(2)[0].T, previous.flatten(2)[0].T, self.weights)
@@ -326,9 +342,14 @@ class SeaController:
             if self.spatial_bounds is not None and len(self.spatial_scores) < self.prefix:
                 self.spatial_scores.append(values[-2])
                 if len(self.spatial_scores) == self.prefix:
-                    self.confidence = spatial_confidence(
-                        sum(self.spatial_scores) / self.prefix, self.spatial_bounds
-                    )
+                    if self.use_spatial_trend:
+                        self.confidence, self.spatial_delta = spatial_trend_gate(
+                            self.spatial_scores, self.spatial_bounds
+                        )
+                    else:
+                        self.confidence = spatial_confidence(
+                            sum(self.spatial_scores) / self.prefix, self.spatial_bounds
+                        )
             self.pending = None
         for key, change in zip(REGIONS, values[:n]):
             self.distance[key] = self.distance.get(key, 0.0) + change
